@@ -1,0 +1,386 @@
+# framecut
+
+Fast, cross-platform scene-cut detector. `framecut` analyzes a video, finds every
+shot change and exports a single keyframe per scene, optionally with a JSON
+report of every cut.
+
+[English](#english) · [Español](#español)
+
+---
+
+## English
+
+### Features
+
+- Native Rust detection engine: HSV histogram distance + block SAD, combined
+  into a weighted `scene_score` in `[0, 1]`.
+- Temporal cooldown (`--min-scene-len`) and flash suppression (`--flash-len`)
+  against strobes, lightning and camera flashes.
+- Sharpest-frame selection: the first *K* frames of each scene are compared by
+  variance of the Laplacian and the crispest one is exported.
+- Two-pass pipeline: detection on a tiny stream (320 px wide by default), then
+  full-resolution extraction of just the frames that are exported.
+- Exact timestamps for variable frame-rate video, read from FFmpeg's
+  `showinfo` filter.
+- Parallel feature computation and parallel extraction/encoding with `rayon`.
+- `jpg`, `png` and `webp` output; JSON report with frame numbers, timestamps
+  and scores.
+- No FFmpeg libraries are linked: `ffmpeg`/`ffprobe` run as subprocesses, so
+  the build is a plain `cargo build` on Linux and Windows.
+
+### Requirements
+
+- Rust 1.80 or newer (`rustup` recommended).
+- FFmpeg 5.1 or newer (`ffmpeg` and `ffprobe`) on the `PATH`, or passed with
+  `--ffmpeg` / `--ffprobe` (env `FRAMECUT_FFMPEG` / `FRAMECUT_FFPROBE`).
+- A C compiler for the default `webp-lossy` feature (libwebp is compiled from
+  source by the `cc` crate). On Windows the MSVC build tools that Rust already
+  requires are enough. Build with `--no-default-features` to skip it; WebP
+  output is then lossless.
+
+### Building
+
+**Linux**
+
+```bash
+# FFmpeg: Debian/Ubuntu: sudo apt install ffmpeg
+#         Fedora:        sudo dnf install ffmpeg
+#         Arch:          sudo pacman -S ffmpeg
+cargo build --release
+./target/release/framecut --help
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Rust: https://rustup.rs (MSVC toolchain, installs the Visual Studio build tools)
+# FFmpeg, any of:
+winget install Gyan.FFmpeg
+# choco install ffmpeg
+# scoop install ffmpeg
+cargo build --release
+.\target\release\framecut.exe --help
+```
+
+**Cross-compiling to Windows from Linux**
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64          # or: sudo dnf install mingw64-gcc
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Because FFmpeg is not linked, there are no system libraries to cross-build.
+`ffmpeg.exe` only has to exist on the target machine. On Windows the
+subprocesses are started with `CREATE_NO_WINDOW`, so no console windows pop up
+when `framecut` is embedded in a GUI application.
+
+Run the tests with `cargo test`.
+
+### Usage
+
+```bash
+# Defaults: jpg, quality 90, threshold 0.32, min scene 0.5 s, output ./scenes
+framecut -i movie.mp4
+
+# WebP at quality 80, JSON report, hardware decoding
+framecut -i movie.mkv -o frames -f webp -q 80 --json --hwaccel
+
+# More sensitive, longer minimum scene, thumbnails at most 1280 px wide
+framecut -i trailer.mov -o thumbs -t 0.25 --min-scene-len 1.0 --max-width 1280
+
+# Disable the sharpness analysis (exports the exact cut frame)
+framecut -i clip.mp4 --sharpest-window 1
+```
+
+| Option | Default | Description |
+|---|---|---|
+| `-i, --input <PATH>` | (required) | Input video. |
+| `-o, --output <DIR>` | `scenes` | Output directory, created if missing. |
+| `-t, --threshold <FLOAT>` | `0.32` | Hybrid score needed to start a new scene (0.0-1.0). Lower means more cuts. |
+| `--min-scene-len <SECONDS>` | `0.5` | Minimum time between two cuts. |
+| `--flash-len <SECONDS>` | `0.2` | A cut whose image returns to the previous shot within this time is discarded (0 disables). |
+| `-f, --format <EXT>` | `jpg` | `jpg`, `png` or `webp`. |
+| `-q, --quality <1-100>` | `90` | Quality for jpg/webp. WebP at 100 is lossless. |
+| `--sharpest-window <N>` | `3` | Frames after each cut compared by sharpness. `1` disables it. |
+| `--json` | off | Write `scenes.json` to the output directory. |
+| `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg. |
+| `--analysis-width <PX>` | `320` | Width of the detection stream. |
+| `--max-width <PX>` | original | Downscale exported frames to at most this width. |
+| `--hist-weight <FLOAT>` | `0.5` | Weight of the histogram term; block SAD gets the rest. |
+| `-j, --jobs <N>` | half the cores | Scenes extracted and encoded concurrently. |
+| `--ffmpeg`, `--ffprobe <PATH>` | from `PATH` | Explicit FFmpeg binaries. |
+| `--quiet` | off | No progress bars or summary. |
+
+### Output
+
+Images are named `scene_<index>_<MMmSSs>.<ext>` after the scene start time, for
+example `scene_0001_00m00s.jpg` or `scene_0042_12m34s.jpg`. Videos longer than
+one hour use `scene_0107_01h02m03s.jpg`. The 4-digit index keeps them in order.
+
+`scenes.json` (with `--json`):
+
+```json
+{
+  "tool": "framecut",
+  "version": "0.1.0",
+  "input": "movie.mp4",
+  "video": { "width": 1920, "height": 1080, "fps": 23.976, "duration": 5400.2, "codec": "h264", "rotation": 0, "...": "..." },
+  "settings": { "threshold": 0.32, "min_scene_len": 0.5, "flash_len": 0.2, "sharpest_window": 3, "...": "..." },
+  "total_frames": 129480,
+  "scene_count": 1312,
+  "scenes": [
+    {
+      "index": 2,
+      "frame": 290,
+      "timestamp": "00:00:12.095",
+      "seconds": 12.095,
+      "cut_frame": 288,
+      "cut_timestamp": "00:00:12.012",
+      "score": 0.8608,
+      "hist_diff": 0.9112,
+      "spatial_diff": 0.8104,
+      "sharpness": 616.89,
+      "end_frame": 410,
+      "duration": 5.088,
+      "file": "scene_0002_00m12s.jpg"
+    }
+  ]
+}
+```
+
+`frame` and `timestamp` belong to the exported frame. `cut_frame` and
+`cut_timestamp` mark where the scene starts. They differ when a sharper frame
+a few frames after the cut was chosen. `score` is `null` for the first scene.
+
+### How it works
+
+**Pass 1: detection.** `ffmpeg` decodes the video and scales it to the analysis
+size (320×180 for 16:9) with area averaging, then writes raw `rgb24` frames to
+stdout. A reader thread reads them from the pipe in batches of 64 frames.
+For each batch, in parallel:
+
+1. **Features per frame.** A joint HSV histogram (16 hue × 4 saturation ×
+   4 value bins, normalized to sum 1) and a BT.601 luma plane. Pixels with low
+   saturation share one hue bin because their hue is mostly noise.
+2. **Histogram distance** between frame *N−1* and *N*: half the L1 distance,
+   `d_h = ½ Σ |H₁ − H₂|`, from 0 (identical) to 1 (disjoint palettes). It
+   catches changes in global color and lighting and ignores motion inside the
+   shot.
+3. **Block SAD.** The luma plane is split into 8×8 blocks. Each block's mean
+   absolute difference is divided by 0.20·255 and capped at 1, and the result
+   is averaged over all blocks to give `d_s` in `[0, 1]`. It catches
+   structural changes even when both shots share a palette, and a few moving
+   objects only saturate a few blocks.
+4. **Hybrid score**: `score = w · d_h + (1 − w) · d_s`, with `w = --hist-weight`.
+
+Then, in frame order:
+
+5. **Threshold and cooldown.** A frame with `score ≥ threshold` opens a new
+   scene, unless the previous cut was less than `--min-scene-len` seconds
+   earlier.
+6. **Flash suppression.** A new cut stays pending for `--flash-len` seconds.
+   If a frame inside that window looks like the last frame before the cut
+   again (score below the threshold), the cut was a flash and is dropped. The
+   cooldown alone cannot catch a flash that happens long after the previous
+   cut.
+
+Timestamps come from ffmpeg's `showinfo` filter, which a separate thread reads
+from ffmpeg's stderr, so variable frame-rate sources are timed correctly.
+
+**Pass 2: extraction.** For each scene, a second `ffmpeg` call seeks to the
+midpoint between the last frame of the previous scene and the cut. That
+position cannot round onto the wrong frame. The call decodes up to
+`--sharpest-window` frames at full or `--max-width` resolution (Lanczos
+scaling with accurate rounding). Each frame is converted to grayscale and
+filtered with the 3×3 Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. The frame with
+the highest variance, which is the sharpest, is encoded. The window never
+extends past the end of the scene. Scenes are processed in parallel
+(`--jobs`), and each worker holds at most two full-size frames at a time.
+
+**Limitations.** Slow fades and long dissolves change little from one frame to
+the next and may stay under the threshold. Lower `--threshold` for that kind of
+material. Very fast whip pans can look like cuts. Raise `--min-scene-len` or
+the threshold if they do.
+
+### License
+
+Released under the MIT License. See [LICENSE](LICENSE).
+
+---
+
+## Español
+
+### Características
+
+- Motor de detección nativo en Rust: diferencia de histograma HSV + SAD por
+  bloques, combinados en un `scene_score` ponderado en `[0, 1]`.
+- Enfriamiento temporal (`--min-scene-len`) y supresión de flashes
+  (`--flash-len`) contra estroboscopios, relámpagos y flashes de cámara.
+- Selección del fotograma más nítido: compara los primeros *K* frames de cada
+  escena mediante la varianza del Laplaciano y exporta el más definido.
+- Pipeline en dos pasadas: detección sobre un stream diminuto (320 px de ancho
+  por defecto) y extracción a resolución completa solo de los frames que se
+  exportan.
+- Timestamps exactos en video de frame rate variable, leídos del filtro
+  `showinfo` de FFmpeg.
+- Cálculo de métricas, extracción y codificación en paralelo con `rayon`.
+- Salida `jpg`, `png` y `webp`, y reporte JSON con número de frame, timestamp y
+  puntuación.
+- No enlaza librerías de FFmpeg: `ffmpeg`/`ffprobe` se ejecutan como
+  subprocesos, así que compilar es un simple `cargo build` en Linux y Windows.
+
+### Requisitos
+
+- Rust 1.80 o superior (se recomienda `rustup`).
+- FFmpeg 5.1 o superior (`ffmpeg` y `ffprobe`) en el `PATH`, o indicados con
+  `--ffmpeg` / `--ffprobe` (variables `FRAMECUT_FFMPEG` / `FRAMECUT_FFPROBE`).
+- Un compilador de C para la feature por defecto `webp-lossy` (el crate `cc`
+  compila libwebp desde el código fuente). En Windows bastan las herramientas
+  MSVC que Rust ya necesita. Con `--no-default-features` se omite y la salida
+  WebP pasa a ser sin pérdida.
+
+### Compilación
+
+**Linux**
+
+```bash
+# FFmpeg: Debian/Ubuntu: sudo apt install ffmpeg
+#         Fedora:        sudo dnf install ffmpeg
+#         Arch:          sudo pacman -S ffmpeg
+cargo build --release
+./target/release/framecut --help
+```
+
+**Windows (PowerShell)**
+
+```powershell
+# Rust: https://rustup.rs (toolchain MSVC, instala las Build Tools de Visual Studio)
+# FFmpeg, cualquiera de:
+winget install Gyan.FFmpeg
+# choco install ffmpeg
+# scoop install ffmpeg
+cargo build --release
+.\target\release\framecut.exe --help
+```
+
+**Compilación cruzada a Windows desde Linux**
+
+```bash
+rustup target add x86_64-pc-windows-gnu
+sudo apt install mingw-w64          # o: sudo dnf install mingw64-gcc
+cargo build --release --target x86_64-pc-windows-gnu
+```
+
+Como FFmpeg no se enlaza, no hay librerías del sistema que compilar para otra
+plataforma. Basta con que `ffmpeg.exe` esté en la máquina de destino. En
+Windows los subprocesos se lanzan con `CREATE_NO_WINDOW`, así que no aparecen
+ventanas de consola si `framecut` se integra en una aplicación gráfica.
+
+Los tests se ejecutan con `cargo test`.
+
+### Uso
+
+```bash
+# Valores por defecto: jpg, calidad 90, umbral 0.32, escena mínima 0.5 s, salida ./scenes
+framecut -i pelicula.mp4
+
+# WebP calidad 80, reporte JSON, decodificación por hardware
+framecut -i pelicula.mkv -o frames -f webp -q 80 --json --hwaccel
+
+# Más sensible, escenas más largas, miniaturas de máximo 1280 px de ancho
+framecut -i trailer.mov -o miniaturas -t 0.25 --min-scene-len 1.0 --max-width 1280
+
+# Sin análisis de nitidez (exporta el frame exacto del corte)
+framecut -i clip.mp4 --sharpest-window 1
+```
+
+| Opción | Por defecto | Descripción |
+|---|---|---|
+| `-i, --input <PATH>` | (obligatorio) | Video de entrada. |
+| `-o, --output <DIR>` | `scenes` | Directorio de salida; se crea si no existe. |
+| `-t, --threshold <FLOAT>` | `0.32` | Puntuación híbrida necesaria para iniciar una escena (0.0-1.0). Más bajo detecta más cortes. |
+| `--min-scene-len <SEGUNDOS>` | `0.5` | Tiempo mínimo entre dos cortes. |
+| `--flash-len <SEGUNDOS>` | `0.2` | Se descarta el corte si la imagen vuelve al plano anterior dentro de este tiempo (0 lo desactiva). |
+| `-f, --format <EXT>` | `jpg` | `jpg`, `png` o `webp`. |
+| `-q, --quality <1-100>` | `90` | Calidad para jpg/webp. WebP con 100 es sin pérdida. |
+| `--sharpest-window <N>` | `3` | Frames tras cada corte que se comparan por nitidez. `1` lo desactiva. |
+| `--json` | no | Escribe `scenes.json` en el directorio de salida. |
+| `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg. |
+| `--analysis-width <PX>` | `320` | Ancho del stream de detección. |
+| `--max-width <PX>` | original | Reduce los frames exportados a este ancho como máximo. |
+| `--hist-weight <FLOAT>` | `0.5` | Peso del término de histograma; el SAD por bloques recibe el resto. |
+| `-j, --jobs <N>` | mitad de los núcleos | Escenas extraídas y codificadas en paralelo. |
+| `--ffmpeg`, `--ffprobe <PATH>` | del `PATH` | Ejecutables de FFmpeg explícitos. |
+| `--quiet` | no | Sin barras de progreso ni resumen. |
+
+### Salida
+
+Las imágenes se nombran `scene_<índice>_<MMmSSs>.<ext>` según el inicio de la
+escena, por ejemplo `scene_0001_00m00s.jpg` o `scene_0042_12m34s.jpg`. Los
+videos de más de una hora usan `scene_0107_01h02m03s.jpg`. El índice de 4
+dígitos mantiene el orden.
+
+En `scenes.json` (con `--json`), `frame` y `timestamp` corresponden al frame
+exportado, y `cut_frame` y `cut_timestamp` al inicio de la escena. Difieren
+cuando se eligió un frame más nítido unos frames después del corte. `score` es
+`null` en la primera escena. El formato completo aparece en la sección en
+inglés.
+
+### Cómo funciona
+
+**Pasada 1: detección.** `ffmpeg` decodifica el video, lo escala al tamaño de
+análisis (320×180 en 16:9) promediando por área y escribe frames `rgb24`
+crudos en stdout. Un hilo lector los toma del pipe en lotes de 64. Para cada
+lote, en paralelo:
+
+1. **Características por frame.** Un histograma HSV conjunto (16 tonos ×
+   4 saturaciones × 4 valores, normalizado para sumar 1) y un plano de luma
+   BT.601. Los píxeles poco saturados comparten un único bin de tono porque su
+   tono es básicamente ruido.
+2. **Distancia de histograma** entre el frame *N−1* y *N*: la mitad de la
+   distancia L1, `d_h = ½ Σ |H₁ − H₂|`, de 0 (idénticos) a 1 (paletas
+   disjuntas). Detecta cambios globales de color e iluminación e ignora el
+   movimiento dentro del plano.
+3. **SAD por bloques.** El plano de luma se divide en bloques de 8×8. La
+   diferencia absoluta media de cada bloque se divide entre 0.20·255 y se
+   limita a 1, y el resultado se promedia sobre todos los bloques para obtener
+   `d_s` en `[0, 1]`. Detecta cambios estructurales aunque ambos planos
+   compartan paleta, y unos pocos objetos en movimiento solo saturan unos
+   pocos bloques.
+4. **Puntuación híbrida**: `score = w · d_h + (1 − w) · d_s`, con
+   `w = --hist-weight`.
+
+Después, en orden de frames:
+
+5. **Umbral y enfriamiento.** Un frame con `score ≥ threshold` abre una escena
+   nueva, salvo que el corte anterior esté a menos de `--min-scene-len`
+   segundos.
+6. **Supresión de flashes.** Cada corte nuevo queda pendiente durante
+   `--flash-len` segundos. Si en esa ventana algún frame vuelve a parecerse al
+   último frame anterior al corte (puntuación bajo el umbral), era un flash y
+   se descarta. El enfriamiento por sí solo no detecta un flash que ocurre
+   mucho después del corte anterior.
+
+Los timestamps salen del filtro `showinfo` de FFmpeg, que se lee de stderr en
+paralelo, así que las fuentes con frame rate variable quedan bien
+sincronizadas.
+
+**Pasada 2: extracción.** Para cada escena, una segunda llamada a `ffmpeg` hace
+seek al punto medio entre el último frame de la escena anterior y el corte.
+Esa posición no puede redondear a un frame equivocado. La llamada decodifica
+hasta `--sharpest-window` frames a resolución completa o `--max-width`
+(escalado Lanczos con redondeo preciso). Cada frame se pasa a escala de grises
+y se filtra con el kernel Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. Se codifica
+el frame con mayor varianza, que es el más nítido. La ventana nunca pasa del
+final de la escena. Las escenas se procesan en paralelo (`--jobs`), y cada hilo
+retiene como máximo dos frames de tamaño completo a la vez.
+
+**Limitaciones.** Los fundidos lentos y los encadenados largos cambian poco de
+un frame a otro y pueden quedar bajo el umbral. Con ese tipo de material, baja
+`--threshold`. Los paneos muy rápidos pueden parecer cortes. Si pasa, sube
+`--min-scene-len` o el umbral.
+
+### Licencia
+
+Distribuido bajo la licencia MIT. Consulta el archivo [LICENSE](LICENSE).
