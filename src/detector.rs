@@ -36,37 +36,54 @@ pub struct FrameFeatures {
     pub width: usize,
     pub height: usize,
     /// Normalized joint HSV histogram (sums to 1).
-    pub hist: Vec<f32>,
+    pub hist: [f32; HIST_BINS],
     /// BT.601 luma plane.
     pub luma: Vec<u8>,
+}
+
+impl Default for FrameFeatures {
+    /// Empty features, to be filled with [`FrameFeatures::update`].
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            hist: [0.0; HIST_BINS],
+            luma: Vec::new(),
+        }
+    }
 }
 
 impl FrameFeatures {
     /// Computes features from packed RGB24 pixels.
     pub fn from_rgb(rgb: &[u8], width: usize, height: usize) -> Self {
+        let mut features = Self::default();
+        features.update(rgb, width, height);
+        features
+    }
+
+    /// Recomputes the features from another frame, reusing the luma buffer.
+    pub fn update(&mut self, rgb: &[u8], width: usize, height: usize) {
         let pixels = width * height;
         assert_eq!(
             rgb.len(),
             pixels * 3,
             "RGB buffer does not match {width}x{height}"
         );
+        self.width = width;
+        self.height = height;
 
-        let mut counts = vec![0u32; HIST_BINS];
-        let mut luma = Vec::with_capacity(pixels);
+        // Luma goes in its own pass so that the compiler can vectorize it.
+        self.luma.resize(pixels, 0);
+        for (y, px) in self.luma.iter_mut().zip(rgb.chunks_exact(3)) {
+            *y = luma_601(px[0], px[1], px[2]);
+        }
+
+        let mut counts = [0u32; HIST_BINS];
         for px in rgb.chunks_exact(3) {
-            let (r, g, b) = (px[0], px[1], px[2]);
-            counts[hsv_bin(r, g, b)] += 1;
-            luma.push(luma_601(r, g, b));
+            counts[hsv_bin(px[0], px[1], px[2])] += 1;
         }
-
         let norm = if pixels > 0 { 1.0 / pixels as f32 } else { 0.0 };
-        let hist = counts.into_iter().map(|c| c as f32 * norm).collect();
-        Self {
-            width,
-            height,
-            hist,
-            luma,
-        }
+        self.hist = counts.map(|c| c as f32 * norm);
     }
 }
 
@@ -108,34 +125,34 @@ pub fn block_sad_score(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
 
     let blocks_x = width.div_ceil(BLOCK_SIZE);
     let blocks_y = height.div_ceil(BLOCK_SIZE);
-    let mut sums = vec![0u32; blocks_x];
     let mut total = 0.0f32;
 
     for by in 0..blocks_y {
-        sums.iter_mut().for_each(|s| *s = 0);
         let y0 = by * BLOCK_SIZE;
         let y1 = (y0 + BLOCK_SIZE).min(height);
-        for y in y0..y1 {
-            let row = y * width;
-            let ra = &a[row..row + width];
-            let rb = &b[row..row + width];
-            for (bx, (ca, cb)) in ra.chunks(BLOCK_SIZE).zip(rb.chunks(BLOCK_SIZE)).enumerate() {
-                sums[bx] += ca
-                    .iter()
-                    .zip(cb)
-                    .map(|(&p, &q)| p.abs_diff(q) as u32)
-                    .sum::<u32>();
-            }
-        }
+        let rows_a = &a[y0 * width..y1 * width];
+        let rows_b = &b[y0 * width..y1 * width];
         let rows = (y1 - y0) as f32;
-        for (bx, &sum) in sums.iter().enumerate() {
-            let cols = ((bx + 1) * BLOCK_SIZE).min(width) - bx * BLOCK_SIZE;
-            let mad = sum as f32 / (rows * cols as f32 * 255.0);
+        for bx in 0..blocks_x {
+            let x0 = bx * BLOCK_SIZE;
+            let x1 = (x0 + BLOCK_SIZE).min(width);
+            let sum: u32 = rows_a
+                .chunks_exact(width)
+                .zip(rows_b.chunks_exact(width))
+                .map(|(ra, rb)| row_sad(&ra[x0..x1], &rb[x0..x1]))
+                .sum();
+            let mad = sum as f32 / (rows * (x1 - x0) as f32 * 255.0);
             total += (mad / BLOCK_SATURATION).min(1.0);
         }
     }
 
     total / (blocks_x * blocks_y) as f32
+}
+
+/// Sum of absolute differences between two rows of a block.
+#[inline]
+fn row_sad(a: &[u8], b: &[u8]) -> u32 {
+    a.iter().zip(b).map(|(&p, &q)| p.abs_diff(q) as u32).sum()
 }
 
 /// BT.601 luma with integer arithmetic.
@@ -151,34 +168,48 @@ pub fn rgb_to_luma(rgb: &[u8]) -> Vec<u8> {
         .collect()
 }
 
+/// Fractional bits of [`HUE_RECIP`].
+const HUE_RECIP_BITS: u32 = 24;
+
+/// `HUE_BINS / (6 * delta)` in fixed point, rounded up, indexed by `delta`.
+const HUE_RECIP: [u32; 256] = {
+    let mut table = [0u32; 256];
+    let mut delta = 1;
+    while delta < 256 {
+        table[delta] = ((HUE_BINS as u32) << HUE_RECIP_BITS).div_ceil(6 * delta as u32);
+        delta += 1;
+    }
+    table
+};
+
 /// Histogram bin of an RGB pixel in the joint HSV space. Pixels with low
 /// saturation share a single hue bin, since their hue is mostly noise.
 #[inline]
 fn hsv_bin(r: u8, g: u8, b: u8) -> usize {
     let max = r.max(g).max(b);
     let min = r.min(g).min(b);
-    let delta = (max - min) as f32;
+    let delta = (max - min) as usize;
 
     let v_bin = (max as usize * VAL_BINS) >> 8;
-    let s = if max == 0 { 0.0 } else { delta / max as f32 };
-    let s_bin = ((s * SAT_BINS as f32) as usize).min(SAT_BINS - 1);
+    // Saturation is delta / max: count the bin edges it reaches instead of dividing.
+    let mut s_bin = 0;
+    for edge in 1..SAT_BINS {
+        s_bin += (delta > 0 && delta * SAT_BINS >= edge * max as usize) as usize;
+    }
 
-    let h_bin = if s_bin == 0 || delta == 0.0 {
+    let h_bin = if s_bin == 0 {
         0
     } else {
-        let (r, g, b) = (r as f32, g as f32, b as f32);
-        let maxf = max as f32;
-        let mut h = if maxf == r {
-            (g - b) / delta
-        } else if maxf == g {
-            2.0 + (b - r) / delta
+        let (r, g, b, d) = (r as i32, g as i32, b as i32, delta as i32);
+        // Position on the hue circle scaled by delta, in 0..6 * delta.
+        let h = if max as i32 == r {
+            g - b + if g < b { 6 * d } else { 0 }
+        } else if max as i32 == g {
+            2 * d + b - r
         } else {
-            4.0 + (r - g) / delta
+            4 * d + r - g
         };
-        if h < 0.0 {
-            h += 6.0;
-        }
-        ((h / 6.0 * HUE_BINS as f32) as usize).min(HUE_BINS - 1)
+        ((h as u32 * HUE_RECIP[delta]) >> HUE_RECIP_BITS) as usize
     };
 
     (h_bin * SAT_BINS + s_bin) * VAL_BINS + v_bin
@@ -493,6 +524,58 @@ mod tests {
         // Pure green sits a third of the way around the hue circle.
         let green = hsv_bin(0, 255, 0);
         assert_eq!(green / (SAT_BINS * VAL_BINS), HUE_BINS / 3);
+    }
+
+    /// Floating-point definition of the bins, used as a reference.
+    fn hsv_bin_float(r: u8, g: u8, b: u8) -> usize {
+        let max = r.max(g).max(b);
+        let min = r.min(g).min(b);
+        let delta = (max - min) as f32;
+
+        let v_bin = (max as usize * VAL_BINS) >> 8;
+        let s = if max == 0 { 0.0 } else { delta / max as f32 };
+        let s_bin = ((s * SAT_BINS as f32) as usize).min(SAT_BINS - 1);
+
+        let h_bin = if s_bin == 0 || delta == 0.0 {
+            0
+        } else {
+            let (r, g, b) = (r as f32, g as f32, b as f32);
+            let maxf = max as f32;
+            let mut h = if maxf == r {
+                (g - b) / delta
+            } else if maxf == g {
+                2.0 + (b - r) / delta
+            } else {
+                4.0 + (r - g) / delta
+            };
+            if h < 0.0 {
+                h += 6.0;
+            }
+            ((h / 6.0 * HUE_BINS as f32) as usize).min(HUE_BINS - 1)
+        };
+
+        (h_bin * SAT_BINS + s_bin) * VAL_BINS + v_bin
+    }
+
+    #[test]
+    fn integer_hsv_bins_match_the_float_definition() {
+        for rgb in 0..1u32 << 24 {
+            let [_, r, g, b] = rgb.to_be_bytes();
+            assert_eq!(hsv_bin(r, g, b), hsv_bin_float(r, g, b), "rgb({r},{g},{b})");
+        }
+    }
+
+    #[test]
+    fn updated_features_match_fresh_ones() {
+        let mut reused = FrameFeatures::from_rgb(&gradient(0), W, H);
+        let small = &solid(10, 200, 90)[..16 * 8 * 3];
+        for (rgb, w, h) in [(small, 16, 8), (&gradient(5)[..], W, H)] {
+            reused.update(rgb, w, h);
+            let fresh = FrameFeatures::from_rgb(rgb, w, h);
+            assert_eq!((reused.width, reused.height), (w, h));
+            assert_eq!(reused.hist, fresh.hist);
+            assert_eq!(reused.luma, fresh.luma);
+        }
     }
 
     #[test]

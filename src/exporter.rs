@@ -210,7 +210,7 @@ fn export_group(
     for chunk in group.chunks(batch.max(1)) {
         let mut frames = Vec::with_capacity(chunk.len());
         for job in chunk {
-            let Some(frame) = stream.next_frame()? else {
+            let Some(frame) = stream.next_frame(Vec::new())? else {
                 stream
                     .finish()
                     .with_context(|| format!("failed to export scene {}", job.index))?;

@@ -6,7 +6,7 @@ use std::ffi::OsString;
 use std::io::{self, BufRead, BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{self, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{self, Receiver};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
@@ -472,15 +472,14 @@ impl FrameStream {
                         Ok(0) | Err(_) => break,
                         Ok(_) => {}
                     }
-                    let text = String::from_utf8_lossy(&line);
-                    let text = text.trim_end();
+                    let text = line.trim_ascii_end();
                     if parse_info {
                         if let Some(info) = parse_showinfo(text) {
                             // The receiver may be gone if the consumer stopped early.
                             let _ = info_tx.send(info);
                             continue;
                         }
-                        if text.starts_with("[Parsed_showinfo") {
+                        if text.starts_with(SHOWINFO_PREFIX) {
                             continue;
                         }
                     }
@@ -489,7 +488,7 @@ impl FrameStream {
                         if tail.len() == STDERR_TAIL_LINES {
                             tail.pop_front();
                         }
-                        tail.push_back(text.to_string());
+                        tail.push_back(String::from_utf8_lossy(text).into_owned());
                     }
                 }
             })
@@ -525,9 +524,11 @@ impl FrameStream {
         self.frames_read
     }
 
-    /// Reads the next frame. Returns `Ok(None)` at the end of the stream.
-    pub fn next_frame(&mut self) -> Result<Option<DecodedFrame>> {
-        let mut data = vec![0u8; self.frame_size];
+    /// Reads the next frame into `data`, which becomes the pixel buffer of the
+    /// returned frame. Passing the buffer of a frame that is no longer needed
+    /// avoids an allocation. Returns `Ok(None)` at the end of the stream.
+    pub fn next_frame(&mut self, mut data: Vec<u8>) -> Result<Option<DecodedFrame>> {
+        data.resize(self.frame_size, 0);
         let filled = read_full(&mut self.stdout, &mut data)?;
         if filled < self.frame_size {
             // Clean EOF, or a truncated trailing frame which is discarded.
@@ -535,9 +536,10 @@ impl FrameStream {
         }
 
         let info = match &self.info_rx {
-            Some(rx) => match rx.recv_timeout(PTS_WAIT) {
+            // The line is normally here already; only wait, with a deadline, if not.
+            Some(rx) => match rx.try_recv().or_else(|_| rx.recv_timeout(PTS_WAIT)) {
                 Ok(info) => Some(info),
-                Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
+                Err(_) => {
                     // Timestamps are no longer in sync with frames; stop using them.
                     self.info_rx = None;
                     None
@@ -651,6 +653,9 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
+/// Start of every line logged by the `showinfo` filter.
+const SHOWINFO_PREFIX: &[u8] = b"[Parsed_showinfo";
+
 /// Per-frame metadata reported by `showinfo`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct FrameInfo {
@@ -660,17 +665,22 @@ struct FrameInfo {
 
 /// Extracts `pts_time` and `iskey` from a `showinfo` frame line such as
 /// `[Parsed_showinfo_2 @ 0x..] n:  12 pts:  12 pts_time:0.48 duration: ...`.
-fn parse_showinfo(line: &str) -> Option<FrameInfo> {
-    if !line.starts_with("[Parsed_showinfo") || !line.contains(" n:") {
-        return None;
-    }
-    let rest = &line[line.find("pts_time:")? + "pts_time:".len()..];
-    let token = rest.split_whitespace().next()?;
-    let pts = token.parse::<f64>().ok().filter(|v| v.is_finite())?;
-    Some(FrameInfo {
+fn parse_showinfo(line: &[u8]) -> Option<FrameInfo> {
+    let line = line.strip_prefix(SHOWINFO_PREFIX)?;
+    let line = after(line, b" n:")?;
+    let rest = after(line, b"pts_time:")?;
+    let token = rest.split(|b| b.is_ascii_whitespace()).next()?;
+    let pts = std::str::from_utf8(token).ok()?.parse::<f64>().ok()?;
+    pts.is_finite().then(|| FrameInfo {
         pts,
-        keyframe: rest.contains(" iskey:1"),
+        keyframe: after(rest, b" iskey:").is_some_and(|v| v.starts_with(b"1")),
     })
+}
+
+/// Part of `text` that follows the first occurrence of `pattern`.
+fn after<'a>(text: &'a [u8], pattern: &[u8]) -> Option<&'a [u8]> {
+    let at = text.windows(pattern.len()).position(|w| w == pattern)?;
+    Some(&text[at + pattern.len()..])
 }
 
 #[cfg(test)]
@@ -690,19 +700,19 @@ mod tests {
     fn parses_showinfo_lines() {
         let line = "[Parsed_showinfo_2 @ 0x7fc5b8010a40] n:   2 pts:      2 pts_time:0.08    duration:      1 i:P iskey:1 type:I";
         assert_eq!(
-            parse_showinfo(line),
+            parse_showinfo(line.as_bytes()),
             Some(FrameInfo {
                 pts: 0.08,
                 keyframe: true
             })
         );
         let line = line.replace("iskey:1 type:I", "iskey:0 type:P");
-        assert!(!parse_showinfo(&line).unwrap().keyframe);
+        assert!(!parse_showinfo(line.as_bytes()).unwrap().keyframe);
         assert_eq!(
-            parse_showinfo("[Parsed_showinfo_2 @ 0x1] color_range:tv"),
+            parse_showinfo(b"[Parsed_showinfo_2 @ 0x1] color_range:tv"),
             None
         );
-        assert_eq!(parse_showinfo("frame=  10 fps=0.0"), None);
+        assert_eq!(parse_showinfo(b"frame=  10 fps=0.0"), None);
     }
 
     #[test]

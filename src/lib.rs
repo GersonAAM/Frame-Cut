@@ -155,15 +155,25 @@ fn analyze(
     let (w, h) = (stream.width() as usize, stream.height() as usize);
 
     let (tx, rx) = mpsc::sync_channel::<Vec<DecodedFrame>>(BATCH_QUEUE);
+    // Analyzed batches go back to the reader so that it reuses their buffers.
+    let (recycle_tx, recycle_rx) = mpsc::channel::<Vec<DecodedFrame>>();
     let reader = thread::Builder::new()
         .name("ffmpeg-reader".into())
         .spawn(move || -> decoder::Result<u64> {
             let mut stream = stream;
             let mut batch = Vec::with_capacity(BATCH_SIZE);
-            while let Some(frame) = stream.next_frame()? {
+            let mut spare: Vec<DecodedFrame> = Vec::new();
+            loop {
+                let buffer = spare.pop().map(|f| f.data).unwrap_or_default();
+                let Some(frame) = stream.next_frame(buffer)? else {
+                    break;
+                };
                 batch.push(frame);
                 if batch.len() == BATCH_SIZE {
-                    let full = std::mem::replace(&mut batch, Vec::with_capacity(BATCH_SIZE));
+                    // `spare` is empty by now: keep its storage for the next batch.
+                    let next = std::mem::take(&mut spare);
+                    let full = std::mem::replace(&mut batch, next);
+                    spare = recycle_rx.try_recv().unwrap_or_default();
                     if tx.send(full).is_err() {
                         return Ok(stream.frames_read());
                     }
@@ -188,67 +198,67 @@ fn analyze(
     let mut pts_table: Vec<f64> =
         Vec::with_capacity(info.estimated_frames().unwrap_or(0) as usize + 16);
     let evaluate_sharpness = opts.sharpest_window > 1;
-    let mut sharpness_table = Vec::new();
+    let mut sharpness_table: Vec<f64> = Vec::new();
     let mut keyframes = Vec::new();
     let mut cuts = Vec::new();
-    let mut prev: Option<FrameFeatures> = None;
+    // Work buffers shared by all batches. `features[0]` holds the last frame of the
+    // previous batch, and frame `i` of the current one is at `features[i + 1]`.
+    let mut features = vec![FrameFeatures::default(); BATCH_SIZE + 1];
+    let mut scores: Vec<Option<ScoreParts>> = Vec::with_capacity(BATCH_SIZE);
     let fps = info.fps;
     let hist_weight = opts.hist_weight;
 
     for batch in rx {
-        let mut features: Vec<FrameFeatures> = batch
-            .par_iter()
-            .map(|f| FrameFeatures::from_rgb(&f.data, w, h))
-            .collect();
+        let len = batch.len();
+        let has_previous = !pts_table.is_empty();
+        features[1..=len]
+            .par_iter_mut()
+            .zip(&batch)
+            .for_each(|(f, frame)| f.update(&frame.data, w, h));
 
         if evaluate_sharpness {
-            sharpness_table.par_extend(
-                features
-                    .par_iter()
-                    .map(|f| laplacian_variance(&f.luma, w, h)),
-            );
+            let done = sharpness_table.len();
+            sharpness_table.resize(done + len, 0.0);
+            sharpness_table[done..]
+                .par_iter_mut()
+                .zip(&features[1..=len])
+                .for_each(|(s, f)| *s = laplacian_variance(&f.luma, w, h));
         }
 
-        let scores: Vec<Option<ScoreParts>> = (0..features.len())
+        (0..len)
             .into_par_iter()
             .map(|i| {
-                let before = if i == 0 {
-                    prev.as_ref()
-                } else {
-                    Some(&features[i - 1])
-                };
-                before.map(|p| scene_score(p, &features[i], hist_weight))
+                (i > 0 || has_previous)
+                    .then(|| scene_score(&features[i], &features[i + 1], hist_weight))
             })
-            .collect();
+            .collect_into_vec(&mut scores);
 
-        for (i, (frame, score)) in batch.iter().zip(scores).enumerate() {
+        for (i, (frame, score)) in batch.iter().zip(&scores).enumerate() {
             let pts = frame.pts.unwrap_or(frame.index as f64 / fps);
             pts_table.push(pts);
             if frame.keyframe {
                 keyframes.push(frame.index);
             }
-            let before = if i == 0 {
-                prev.as_ref()
-            } else {
-                Some(&features[i - 1])
-            };
-            match (before, score) {
-                (Some(p), Some(s)) => {
-                    if let Some(cut) = detector.push(frame.index, pts, p, &features[i], s) {
+            match score {
+                Some(s) => {
+                    let (before, current) = (&features[i], &features[i + 1]);
+                    if let Some(cut) = detector.push(frame.index, pts, before, current, *s) {
                         cuts.push(cut);
                     }
                 }
-                _ => detector.start(pts),
+                None => detector.start(pts),
             }
         }
 
         if let Some(pb) = progress {
-            pb.inc(batch.len() as u64);
-            if pb.length().is_some_and(|len| pb.position() > len) {
+            pb.inc(len as u64);
+            if pb.length().is_some_and(|total| pb.position() > total) {
                 pb.set_length(pb.position());
             }
         }
-        prev = features.pop();
+        features.swap(0, len);
+        // The reader may have finished already; then the buffers are just dropped.
+        let _ = recycle_tx.send(batch);
     }
 
     cuts.extend(detector.finish());
