@@ -13,9 +13,27 @@ use indicatif::ProgressBar;
 use rayon::prelude::*;
 use serde::Serialize;
 
-use crate::cli::OutputFormat;
 use crate::decoder::{FfmpegTools, FrameStream, VideoInfo};
 use crate::detector::{laplacian_variance, rgb_to_luma, ScoreParts};
+
+/// Supported output image formats for exported keyframes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum OutputFormat {
+    Jpg,
+    Png,
+    Webp,
+}
+
+impl OutputFormat {
+    pub fn extension(self) -> &'static str {
+        match self {
+            OutputFormat::Jpg => "jpg",
+            OutputFormat::Png => "png",
+            OutputFormat::Webp => "webp",
+        }
+    }
+}
 
 /// Everything needed to export one scene.
 #[derive(Debug, Clone)]
@@ -51,7 +69,7 @@ pub struct ExportSettings {
     pub height: u32,
 }
 
-/// Metadata of an exported scene, as written to `scenes.json`.
+/// Metadata of a detected or exported scene, as written to `scenes.json`.
 #[derive(Debug, Clone, Serialize)]
 pub struct ExportedScene {
     pub index: usize,
@@ -66,11 +84,38 @@ pub struct ExportedScene {
     pub score: Option<f32>,
     pub hist_diff: Option<f32>,
     pub spatial_diff: Option<f32>,
-    /// Laplacian variance of the exported frame; `null` when the window is 1.
+    /// Laplacian variance of the exported frame; `null` when the window is 1 or in `--json-only` mode.
     pub sharpness: Option<f64>,
     pub end_frame: u64,
+    pub end_timestamp: String,
+    pub end_seconds: f64,
     pub duration: f64,
-    pub file: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub file: Option<String>,
+}
+
+/// Converts detected `SceneJob`s into `ExportedScene` metadata without exporting images.
+pub fn scenes_without_export(scenes: &[SceneJob]) -> Vec<ExportedScene> {
+    scenes
+        .iter()
+        .map(|job| ExportedScene {
+            index: job.index,
+            frame: job.start_frame,
+            timestamp: format_timestamp(job.start_pts),
+            seconds: round_ms(job.start_pts),
+            cut_frame: job.start_frame,
+            cut_timestamp: format_timestamp(job.start_pts),
+            score: job.score.map(|s| round4(s.combined)),
+            hist_diff: job.score.map(|s| round4(s.hist)),
+            spatial_diff: job.score.map(|s| round4(s.spatial)),
+            sharpness: None,
+            end_frame: job.end_frame,
+            end_timestamp: format_timestamp(job.end_pts),
+            end_seconds: round_ms(job.end_pts),
+            duration: round_ms((job.end_pts - job.start_pts).max(0.0)),
+            file: None,
+        })
+        .collect()
 }
 
 /// Exports all scenes using `jobs` worker threads. Results are sorted by scene index.
@@ -179,8 +224,10 @@ pub fn export_scene(job: &SceneJob, settings: &ExportSettings) -> Result<Exporte
         spatial_diff: job.score.map(|s| round4(s.spatial)),
         sharpness: evaluate.then(|| (sharpness * 100.0).round() / 100.0),
         end_frame: job.end_frame,
+        end_timestamp: format_timestamp(job.end_pts),
+        end_seconds: round_ms(job.end_pts),
         duration: round_ms((job.end_pts - job.start_pts).max(0.0)),
-        file: file_name,
+        file: Some(file_name),
     })
 }
 
@@ -308,15 +355,15 @@ struct Report<'a> {
     scenes: &'a [ExportedScene],
 }
 
-/// Writes `scenes.json` into `out_dir` and returns its path.
-pub fn write_report(
-    out_dir: &Path,
+/// Writes the JSON report to any [`Write`] sink (e.g. a file or `std::io::stdout()`).
+pub fn write_report_to_writer<W: Write>(
+    mut writer: W,
     input: &Path,
     video: &VideoInfo,
     settings: &ReportSettings,
     total_frames: u64,
     scenes: &[ExportedScene],
-) -> Result<PathBuf> {
+) -> Result<()> {
     let report = Report {
         tool: env!("CARGO_PKG_NAME"),
         version: env!("CARGO_PKG_VERSION"),
@@ -327,14 +374,43 @@ pub fn write_report(
         scene_count: scenes.len(),
         scenes,
     };
+    serde_json::to_writer_pretty(&mut writer, &report)?;
+    writer.write_all(b"\n")?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes `scenes.json` into `out_dir` and returns its path.
+pub fn write_report(
+    out_dir: &Path,
+    input: &Path,
+    video: &VideoInfo,
+    settings: &ReportSettings,
+    total_frames: u64,
+    scenes: &[ExportedScene],
+) -> Result<PathBuf> {
     let path = out_dir.join("scenes.json");
-    let file =
-        File::create(&path).with_context(|| format!("could not create {}", path.display()))?;
-    let mut out = BufWriter::new(file);
-    serde_json::to_writer_pretty(&mut out, &report)?;
-    out.write_all(b"\n")?;
-    out.flush()?;
+    write_report_file(&path, input, video, settings, total_frames, scenes)?;
     Ok(path)
+}
+
+/// Writes the JSON report to `path`, creating parent directories if needed.
+pub fn write_report_file(
+    path: &Path,
+    input: &Path,
+    video: &VideoInfo,
+    settings: &ReportSettings,
+    total_frames: u64,
+    scenes: &[ExportedScene],
+) -> Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("could not create directory {}", parent.display()))?;
+    }
+    let file =
+        File::create(path).with_context(|| format!("could not create {}", path.display()))?;
+    let out = BufWriter::new(file);
+    write_report_to_writer(out, input, video, settings, total_frames, scenes)
 }
 
 #[cfg(test)]

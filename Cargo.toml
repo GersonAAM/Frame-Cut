@@ -7,8 +7,12 @@ license = "MIT"
 rust-version = "1.80"
 description = "Fast cross-platform scene-cut detector that exports one keyframe per shot, driven by an FFmpeg subprocess"
 readme = "README.md"
-keywords = ["video", "scene-detection", "ffmpeg", "keyframe", "cli"]
-categories = ["command-line-utilities", "multimedia::video"]
+keywords = ["video", "scene-detection", "computer-vision", "ffmpeg", "cli"]
+categories = ["command-line-utilities", "multimedia::video", "computer-vision"]
+
+[lib]
+name = "framecut"
+path = "src/lib.rs"
 
 [[bin]]
 name = "framecut"

@@ -46,6 +46,14 @@ pub struct Cli {
     #[arg(long)]
     pub json: bool,
 
+    /// Detect scenes and write JSON with timestamps without exporting keyframe images.
+    #[arg(long)]
+    pub json_only: bool,
+
+    /// Write the JSON report to this path (use `-` for stdout; implies --json).
+    #[arg(long, value_name = "PATH")]
+    pub json_out: Option<PathBuf>,
+
     /// Enable FFmpeg hardware-accelerated decoding (-hwaccel auto).
     #[arg(long)]
     pub hwaccel: bool,
@@ -108,6 +116,16 @@ impl OutputFormat {
     }
 }
 
+impl From<OutputFormat> for framecut::exporter::OutputFormat {
+    fn from(fmt: OutputFormat) -> Self {
+        match fmt {
+            OutputFormat::Jpg => Self::Jpg,
+            OutputFormat::Png => Self::Png,
+            OutputFormat::Webp => Self::Webp,
+        }
+    }
+}
+
 fn parse_unit(s: &str) -> Result<f32, String> {
     let v: f32 = s.parse().map_err(|_| format!("`{s}` is not a number"))?;
     if (0.0..=1.0).contains(&v) {
@@ -144,7 +162,14 @@ mod tests {
         assert_eq!(cli.format, OutputFormat::Jpg);
         assert_eq!(cli.quality, 90);
         assert_eq!(cli.sharpest_window, 3);
-        assert!(!cli.json && !cli.hwaccel);
+        assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
+    }
+
+    #[test]
+    fn json_flags_parse() {
+        let cli = Cli::try_parse_from(["framecut", "-i", "in.mp4", "--json-only", "--json-out", "-"]).unwrap();
+        assert!(cli.json_only);
+        assert_eq!(cli.json_out, Some(PathBuf::from("-")));
     }
 
     #[test]
