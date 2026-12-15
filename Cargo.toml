@@ -17,18 +17,21 @@ path = "src/lib.rs"
 [[bin]]
 name = "framecut"
 path = "src/main.rs"
+required-features = ["cli"]
 
 [features]
-default = ["webp-lossy"]
+default = ["cli", "webp-lossy"]
+# Command-line program. Disable default features to use only the library.
+cli = ["dep:anyhow", "dep:clap", "dep:indicatif"]
 # Lossy WebP through libwebp (built from source by the `cc` crate, no system
 # library needed). Without this feature WebP output is lossless via `image`.
 webp-lossy = ["dep:webp"]
 
 [dependencies]
-anyhow = "1"
-clap = { version = "4.5", features = ["derive", "env", "wrap_help"] }
+anyhow = { version = "1", optional = true }
+clap = { version = "4.5", features = ["derive", "env", "wrap_help"], optional = true }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
-indicatif = "0.17"
+indicatif = { version = "0.17", optional = true }
 rayon = "1.10"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

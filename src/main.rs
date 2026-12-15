@@ -103,7 +103,22 @@ fn run(cli: Cli) -> Result<()> {
             cli.sharpest_window
         },
     };
-    let detection = detect_scenes_with_info(&cli.input, info, &opts, Some(&analyze_pb))?;
+    let detection = detect_scenes_with_info(
+        &cli.input,
+        info,
+        &opts,
+        Some(&|frames| {
+            analyze_pb.inc(frames);
+            // The frame count is an estimate and may fall short.
+            if analyze_pb
+                .length()
+                .is_some_and(|len| analyze_pb.position() > len)
+            {
+                analyze_pb.set_length(analyze_pb.position());
+            }
+        }),
+    )?;
+    analyze_pb.finish_and_clear();
 
     let exported = if cli.json_only {
         exporter::scenes_without_export(&detection.scenes)
@@ -120,7 +135,18 @@ fn run(cli: Cli) -> Result<()> {
             resize: !detection.info.is_native_size(ew, eh),
         };
         let progress = make_bar(detection.scenes.len() as u64, "export", "scenes", cli.quiet);
-        let res = exporter::export_all(&detection.scenes, &settings, jobs, &progress)?;
+        let pool = rayon::ThreadPoolBuilder::new()
+            .num_threads(jobs)
+            .thread_name(|i| format!("export-{i}"))
+            .build()
+            .context("could not create the export thread pool")?;
+        let res = pool.install(|| {
+            exporter::export_all(
+                &detection.scenes,
+                &settings,
+                Some(&|scenes| progress.inc(scenes)),
+            )
+        })?;
         progress.finish_and_clear();
         res
     };

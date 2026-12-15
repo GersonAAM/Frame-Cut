@@ -17,26 +17,36 @@
 //!         scene.index, scene.start_pts, scene.end_pts, scene.start_frame, scene.end_frame
 //!     );
 //! }
-//! # Ok::<(), anyhow::Error>(())
+//! # Ok::<(), framecut::FramecutError>(())
 //! ```
+//!
+//! # Cargo features
+//!
+//! * `cli` (default): the `framecut` program. Library users can leave out its
+//!   dependencies with `default-features = false`.
+//! * `webp-lossy` (default): lossy WebP output through libwebp.
 
 pub mod decoder;
 pub mod detector;
+pub mod error;
 pub mod exporter;
+pub mod progress;
 
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
 
-use anyhow::{anyhow, bail, Context, Result};
-use indicatif::ProgressBar;
 use rayon::prelude::*;
 
 use decoder::{DecodedFrame, FfmpegTools, FrameStream, VideoInfo};
 use detector::{
     laplacian_variance, scene_score, Cut, DetectorConfig, FrameFeatures, ScoreParts, ShotDetector,
 };
+use error::Result;
 use exporter::SceneJob;
+
+pub use error::FramecutError;
+pub use progress::ProgressReporter;
 
 /// Frames handed from the decoder thread to the analysis stage at once.
 const BATCH_SIZE: usize = 64;
@@ -102,19 +112,21 @@ struct Analysis {
 /// Probes `input`, runs the low-resolution shot-boundary detection pass, and
 /// returns the detected scenes with exact frame indices and timestamps.
 ///
-/// Pass `Some(&progress)` to drive an `indicatif::ProgressBar` during analysis,
-/// or `None` to run silently.
+/// `progress` is told how many frames have been analyzed; it can be a closure such
+/// as `Some(&|frames| println!("+{frames}"))`, or `None` to run silently.
 pub fn detect_scenes(
     input: &Path,
     opts: &DetectionOptions,
-    progress: Option<&ProgressBar>,
+    progress: Option<&dyn ProgressReporter>,
 ) -> Result<DetectionResult> {
     if !input.is_file() {
-        bail!("input file not found: {}", input.display());
+        return Err(FramecutError::InputNotFound(input.to_path_buf()));
     }
 
-    let info = decoder::probe(&opts.tools, input)
-        .with_context(|| format!("could not probe {}", input.display()))?;
+    let info = decoder::probe(&opts.tools, input).map_err(|source| FramecutError::Probe {
+        path: input.to_path_buf(),
+        source,
+    })?;
     detect_scenes_with_info(input, info, opts, progress)
 }
 
@@ -123,14 +135,14 @@ pub fn detect_scenes_with_info(
     input: &Path,
     info: VideoInfo,
     opts: &DetectionOptions,
-    progress: Option<&ProgressBar>,
+    progress: Option<&dyn ProgressReporter>,
 ) -> Result<DetectionResult> {
     let (aw, ah) = info.analysis_size(opts.analysis_width);
 
     let analysis = analyze(input, opts, &info, aw, ah, progress)?;
     let total_frames = analysis.pts.len() as u64;
     if total_frames == 0 {
-        bail!("ffmpeg decoded no frames from {}", input.display());
+        return Err(FramecutError::NoFrames(input.to_path_buf()));
     }
 
     let scenes = build_scene_jobs(&analysis, &info, opts.sharpest_window as usize);
@@ -149,7 +161,7 @@ fn analyze(
     info: &VideoInfo,
     aw: u32,
     ah: u32,
-    progress: Option<&ProgressBar>,
+    progress: Option<&dyn ProgressReporter>,
 ) -> Result<Analysis> {
     let stream = FrameStream::analysis(&opts.tools, input, aw, ah)?;
     let (w, h) = (stream.width() as usize, stream.height() as usize);
@@ -185,7 +197,7 @@ fn analyze(
             drop(tx);
             stream.finish()
         })
-        .context("could not start the decoder thread")?;
+        .map_err(FramecutError::DecoderThread)?;
 
     let mut detector = ShotDetector::new(
         DetectorConfig {
@@ -250,11 +262,8 @@ fn analyze(
             }
         }
 
-        if let Some(pb) = progress {
-            pb.inc(len as u64);
-            if pb.length().is_some_and(|total| pb.position() > total) {
-                pb.set_length(pb.position());
-            }
+        if let Some(progress) = progress {
+            progress.advance(len as u64);
         }
         features.swap(0, len);
         // The reader may have finished already; then the buffers are just dropped.
@@ -262,13 +271,10 @@ fn analyze(
     }
 
     cuts.extend(detector.finish());
-    if let Some(pb) = progress {
-        pb.finish_and_clear();
-    }
     reader
         .join()
-        .map_err(|_| anyhow!("decoder thread panicked"))?
-        .context("decoding failed")?;
+        .map_err(|_| FramecutError::DecoderPanicked)?
+        .map_err(FramecutError::Decoding)?;
 
     Ok(Analysis {
         pts: pts_table,

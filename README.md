@@ -35,7 +35,7 @@ report of every cut.
   `--ffmpeg` / `--ffprobe` (env `FRAMECUT_FFMPEG` / `FRAMECUT_FFPROBE`).
 - A C compiler for the default `webp-lossy` feature (libwebp is compiled from
   source by the `cc` crate). On Windows the MSVC build tools that Rust already
-  requires are enough. Build with `--no-default-features` to skip it; WebP
+  requires are enough. Build with `--no-default-features --features cli` to skip it; WebP
   output is then lossless.
 
 ### Building
@@ -208,6 +208,33 @@ the next and may stay under the threshold. Lower `--threshold` for that kind of
 material. Very fast whip pans can look like cuts. Raise `--min-scene-len` or
 the threshold if they do.
 
+### Library
+
+Without the default features, the crate leaves out `clap`, `indicatif` and
+`anyhow`:
+
+```toml
+framecut = { version = "0.1", default-features = false }
+```
+
+```rust
+use std::path::Path;
+use framecut::{detect_scenes, DetectionOptions, FramecutError};
+
+fn main() -> Result<(), FramecutError> {
+    let on_progress = |frames: u64| eprintln!("+{frames} frames");
+    let opts = DetectionOptions::default();
+    let result = detect_scenes(Path::new("movie.mp4"), &opts, Some(&on_progress))?;
+    println!("{} scenes", result.scenes.len());
+    Ok(())
+}
+```
+
+Progress goes to any closure or `ProgressReporter`. `exporter::export_all` runs
+on the current `rayon` pool, so repeated calls do not
+rebuild it. Add
+`features = ["webp-lossy"]` for lossy WebP.
+
 ### License
 
 Released under the MIT License. See [LICENSE](LICENSE).
@@ -242,7 +269,7 @@ Released under the MIT License. See [LICENSE](LICENSE).
   `--ffmpeg` / `--ffprobe` (variables `FRAMECUT_FFMPEG` / `FRAMECUT_FFPROBE`).
 - Un compilador de C para la feature por defecto `webp-lossy` (el crate `cc`
   compila libwebp desde el código fuente). En Windows bastan las herramientas
-  MSVC que Rust ya necesita. Con `--no-default-features` se omite y la salida
+  MSVC que Rust ya necesita. Con `--no-default-features --features cli` se omite y la salida
   WebP pasa a ser sin pérdida.
 
 ### Compilación
@@ -391,6 +418,21 @@ ahorra. Los grupos se procesan en paralelo (`--jobs`).
 un frame a otro y pueden quedar bajo el umbral. Con ese tipo de material, baja
 `--threshold`. Los paneos muy rápidos pueden parecer cortes. Si pasa, sube
 `--min-scene-len` o el umbral.
+
+### Librería
+
+Sin las features por defecto, el crate no incluye `clap`, `indicatif` ni
+`anyhow`:
+
+```toml
+framecut = { version = "0.1", default-features = false }
+```
+
+El ejemplo de uso está en la sección en inglés. El progreso se recibe con
+cualquier closure o `ProgressReporter`, y los errores son de tipo
+`FramecutError`. `exporter::export_all` usa el pool de `rayon` actual, así que
+llamarla muchas veces no lo vuelve a crear. Añade `features = ["webp-lossy"]`
+para WebP con pérdida.
 
 ### Licencia
 

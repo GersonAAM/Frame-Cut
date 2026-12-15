@@ -1,19 +1,19 @@
 //! Full-quality frame extraction, parallel image encoding and the JSON report.
 
 use std::fs::File;
-use std::io::{BufWriter, Write};
+use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
-use anyhow::{bail, Context, Result};
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
-use image::{ExtendedColorType, ImageEncoder};
-use indicatif::ProgressBar;
+use image::{ExtendedColorType, ImageEncoder, ImageError, ImageResult};
 use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::decoder::{FfmpegTools, FrameStream, VideoInfo};
 use crate::detector::ScoreParts;
+use crate::error::{FramecutError, Result};
+use crate::progress::ProgressReporter;
 
 /// Frames worth decoding and discarding to reach the next GOP instead of starting
 /// another ffmpeg process.
@@ -130,30 +130,26 @@ pub fn scenes_without_export(scenes: &[SceneJob]) -> Vec<ExportedScene> {
         .collect()
 }
 
-/// Exports all scenes using `jobs` worker threads. Scenes that are close together
-/// share one ffmpeg process. Results are sorted by scene index.
+/// Exports all scenes. Scenes that are close together share one ffmpeg process.
+/// Results are sorted by scene index, and `progress` is told about every scene
+/// written.
+///
+/// Work runs on the current rayon thread pool, whose size sets how many scenes are
+/// processed at once; no pool is created per call. To use a different limit,
+/// build one `rayon::ThreadPool` and call this function inside its `install`.
 pub fn export_all(
     scenes: &[SceneJob],
     settings: &ExportSettings,
-    jobs: usize,
-    progress: &ProgressBar,
+    progress: Option<&dyn ProgressReporter>,
 ) -> Result<Vec<ExportedScene>> {
-    let jobs = jobs.max(1);
+    let jobs = rayon::current_num_threads();
     let groups = group_scenes(scenes, jobs);
     // With fewer groups than workers, each group encodes several frames at once.
     let batch = jobs.div_ceil(groups.len().max(1));
-    let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs)
-        .thread_name(|i| format!("export-{i}"))
-        .build()
-        .context("could not create the export thread pool")?;
-
-    let exported = pool.install(|| {
-        groups
-            .par_iter()
-            .map(|group| export_group(group, settings, batch, progress))
-            .collect::<Result<Vec<_>>>()
-    })?;
+    let exported = groups
+        .par_iter()
+        .map(|group| export_group(group, settings, batch, progress))
+        .collect::<Result<Vec<_>>>()?;
 
     let mut results: Vec<ExportedScene> = exported.into_iter().flatten().collect();
 
@@ -192,7 +188,7 @@ fn export_group(
     group: &[SceneJob],
     settings: &ExportSettings,
     batch: usize,
-    progress: &ProgressBar,
+    progress: Option<&dyn ProgressReporter>,
 ) -> Result<Vec<ExportedScene>> {
     let first = &group[0];
     let offsets: Vec<u64> = group.iter().map(|job| job.frame - first.frame).collect();
@@ -213,22 +209,22 @@ fn export_group(
             let Some(frame) = stream.next_frame(Vec::new())? else {
                 stream
                     .finish()
-                    .with_context(|| format!("failed to export scene {}", job.index))?;
-                bail!(
-                    "failed to export scene {}: ffmpeg returned no frame at {} (frame {})",
-                    job.index,
-                    format_timestamp(job.frame_pts),
-                    job.frame
-                );
+                    .map_err(|e| FramecutError::from(e).in_scene(job.index))?;
+                let missing = FramecutError::MissingFrame {
+                    timestamp: format_timestamp(job.frame_pts),
+                    frame: job.frame,
+                };
+                return Err(missing.in_scene(job.index));
             };
             frames.push((job, frame.data));
         }
         let written = frames
             .par_iter()
             .map(|(job, pixels)| {
-                let res = write_scene(job, pixels, settings)
-                    .with_context(|| format!("failed to export scene {}", job.index));
-                progress.inc(1);
+                let res = write_scene(job, pixels, settings).map_err(|e| e.in_scene(job.index));
+                if let Some(progress) = progress {
+                    progress.advance(1);
+                }
                 res
             })
             .collect::<Result<Vec<_>>>()?;
@@ -253,8 +249,7 @@ fn write_scene(job: &SceneJob, pixels: &[u8], settings: &ExportSettings) -> Resu
         settings.height,
         settings.format,
         settings.quality,
-    )
-    .with_context(|| format!("could not write {}", path.display()))?;
+    )?;
 
     Ok(ExportedScene {
         index: job.index,
@@ -284,6 +279,23 @@ pub fn write_image(
     format: OutputFormat,
     quality: u8,
 ) -> Result<()> {
+    encode_image(path, rgb, width, height, format, quality).map_err(|e| FramecutError::WriteFile {
+        path: path.to_path_buf(),
+        source: match e {
+            ImageError::IoError(e) => e,
+            e => io::Error::other(e),
+        },
+    })
+}
+
+fn encode_image(
+    path: &Path,
+    rgb: &[u8],
+    width: u32,
+    height: u32,
+    format: OutputFormat,
+    quality: u8,
+) -> ImageResult<()> {
     let file = File::create(path)?;
     let mut out = BufWriter::new(file);
     match format {
@@ -309,7 +321,7 @@ fn write_webp<W: Write>(
     width: u32,
     height: u32,
     quality: u8,
-) -> Result<()> {
+) -> ImageResult<()> {
     let encoder = webp::Encoder::from_rgb(rgb, width, height);
     let data = if quality >= 100 {
         encoder.encode_lossless()
@@ -327,7 +339,7 @@ fn write_webp<W: Write>(
     width: u32,
     height: u32,
     _quality: u8,
-) -> Result<()> {
+) -> ImageResult<()> {
     image::codecs::webp::WebPEncoder::new_lossless(out).write_image(
         rgb,
         width,
@@ -418,10 +430,11 @@ pub fn write_report_to_writer<W: Write>(
         scene_count: scenes.len(),
         scenes,
     };
-    serde_json::to_writer_pretty(&mut writer, &report)?;
-    writer.write_all(b"\n")?;
-    writer.flush()?;
-    Ok(())
+    serde_json::to_writer_pretty(&mut writer, &report)
+        .map_err(io::Error::from)
+        .and_then(|()| writer.write_all(b"\n"))
+        .and_then(|()| writer.flush())
+        .map_err(FramecutError::WriteReport)
 }
 
 /// Writes `scenes.json` into `out_dir` and returns its path.
@@ -448,11 +461,15 @@ pub fn write_report_file(
     scenes: &[ExportedScene],
 ) -> Result<()> {
     if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("could not create directory {}", parent.display()))?;
+        std::fs::create_dir_all(parent).map_err(|source| FramecutError::CreateDir {
+            path: parent.to_path_buf(),
+            source,
+        })?;
     }
-    let file =
-        File::create(path).with_context(|| format!("could not create {}", path.display()))?;
+    let file = File::create(path).map_err(|source| FramecutError::WriteFile {
+        path: path.to_path_buf(),
+        source,
+    })?;
     let out = BufWriter::new(file);
     write_report_to_writer(out, input, video, settings, total_frames, scenes)
 }
