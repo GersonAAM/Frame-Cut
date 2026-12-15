@@ -33,7 +33,9 @@ use indicatif::ProgressBar;
 use rayon::prelude::*;
 
 use decoder::{DecodedFrame, FfmpegTools, FrameStream, VideoInfo};
-use detector::{scene_score, Cut, DetectorConfig, FrameFeatures, ScoreParts, ShotDetector};
+use detector::{
+    laplacian_variance, scene_score, Cut, DetectorConfig, FrameFeatures, ScoreParts, ShotDetector,
+};
 use exporter::SceneJob;
 
 /// Frames handed from the decoder thread to the analysis stage at once.
@@ -80,7 +82,6 @@ impl Default for DetectionOptions {
 /// Output of the detection pass.
 #[derive(Debug, Clone)]
 pub struct DetectionResult {
-    pub ffmpeg_version: String,
     pub info: VideoInfo,
     pub analysis_width: u32,
     pub analysis_height: u32,
@@ -91,6 +92,10 @@ pub struct DetectionResult {
 /// Raw output of frame-level analysis before grouping into scenes.
 struct Analysis {
     pts: Vec<f64>,
+    /// Sharpness of every frame; empty when the sharpness window is 1.
+    sharpness: Vec<f64>,
+    /// Indices of the source keyframes, in increasing order.
+    keyframes: Vec<u64>,
     cuts: Vec<Cut>,
 }
 
@@ -108,9 +113,18 @@ pub fn detect_scenes(
         bail!("input file not found: {}", input.display());
     }
 
-    let ffmpeg_version = opts.tools.verify()?;
     let info = decoder::probe(&opts.tools, input)
         .with_context(|| format!("could not probe {}", input.display()))?;
+    detect_scenes_with_info(input, info, opts, progress)
+}
+
+/// Same as [`detect_scenes`], for callers that already ran [`decoder::probe`] on `input`.
+pub fn detect_scenes_with_info(
+    input: &Path,
+    info: VideoInfo,
+    opts: &DetectionOptions,
+    progress: Option<&ProgressBar>,
+) -> Result<DetectionResult> {
     let (aw, ah) = info.analysis_size(opts.analysis_width);
 
     let analysis = analyze(input, opts, &info, aw, ah, progress)?;
@@ -121,7 +135,6 @@ pub fn detect_scenes(
 
     let scenes = build_scene_jobs(&analysis, &info, opts.sharpest_window as usize);
     Ok(DetectionResult {
-        ffmpeg_version,
         info,
         analysis_width: aw,
         analysis_height: ah,
@@ -174,6 +187,9 @@ fn analyze(
     );
     let mut pts_table: Vec<f64> =
         Vec::with_capacity(info.estimated_frames().unwrap_or(0) as usize + 16);
+    let evaluate_sharpness = opts.sharpest_window > 1;
+    let mut sharpness_table = Vec::new();
+    let mut keyframes = Vec::new();
     let mut cuts = Vec::new();
     let mut prev: Option<FrameFeatures> = None;
     let fps = info.fps;
@@ -184,6 +200,14 @@ fn analyze(
             .par_iter()
             .map(|f| FrameFeatures::from_rgb(&f.data, w, h))
             .collect();
+
+        if evaluate_sharpness {
+            sharpness_table.par_extend(
+                features
+                    .par_iter()
+                    .map(|f| laplacian_variance(&f.luma, w, h)),
+            );
+        }
 
         let scores: Vec<Option<ScoreParts>> = (0..features.len())
             .into_par_iter()
@@ -200,6 +224,9 @@ fn analyze(
         for (i, (frame, score)) in batch.iter().zip(scores).enumerate() {
             let pts = frame.pts.unwrap_or(frame.index as f64 / fps);
             pts_table.push(pts);
+            if frame.keyframe {
+                keyframes.push(frame.index);
+            }
             let before = if i == 0 {
                 prev.as_ref()
             } else {
@@ -235,6 +262,8 @@ fn analyze(
 
     Ok(Analysis {
         pts: pts_table,
+        sharpness: sharpness_table,
+        keyframes,
         cuts,
     })
 }
@@ -259,16 +288,19 @@ fn build_scene_jobs(analysis: &Analysis, info: &VideoInfo, window: usize) -> Vec
             } else {
                 pts[total as usize - 1] + frame_dur
             };
-            // Seek halfway between the previous frame and the cut so that rounding
+            let len = ((end - start) as usize).min(window.max(1));
+            let (frame, sharpness) = sharpest_frame(&analysis.sharpness, start, len);
+            let frame_pts = pts[frame as usize];
+            // Seek halfway between the previous frame and the exported one so that rounding
             // in the container timestamps cannot land on the wrong frame.
-            let seek = if start == 0 {
+            let seek = if frame == 0 {
                 0.0
             } else {
-                let prev = pts[start as usize - 1];
-                (prev + (start_pts - prev) * 0.5).max(0.0)
+                let prev = pts[frame as usize - 1];
+                (prev + (frame_pts - prev) * 0.5).max(0.0)
             };
-            let len = ((end - start) as usize).min(window.max(1));
-            let window_pts = pts[start as usize..start as usize + len].to_vec();
+            let next_key = analysis.keyframes.partition_point(|&k| k <= frame);
+            let gop_start = next_key.checked_sub(1).map_or(0, |k| analysis.keyframes[k]);
             SceneJob {
                 index: i + 1,
                 start_frame: start,
@@ -276,9 +308,42 @@ fn build_scene_jobs(analysis: &Analysis, info: &VideoInfo, window: usize) -> Vec
                 end_frame: end,
                 end_pts,
                 score,
+                frame,
+                frame_pts,
+                sharpness,
                 seek,
-                window_pts,
+                gop_start,
             }
         })
         .collect()
+}
+
+/// Picks the sharpest of the `len` frames starting at `start`; the earliest one wins ties.
+/// Returns `start` without a sharpness value when there is nothing to compare.
+fn sharpest_frame(sharpness: &[f64], start: u64, len: usize) -> (u64, Option<f64>) {
+    let first = start as usize;
+    if len < 2 || sharpness.is_empty() {
+        return (start, None);
+    }
+    let mut best = first;
+    for i in first + 1..first + len {
+        if sharpness[i] > sharpness[best] {
+            best = i;
+        }
+    }
+    (best as u64, Some(sharpness[best]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sharpest_frame_stays_in_window() {
+        let sharpness = [1.0, 5.0, 5.0, 9.0];
+        assert_eq!(sharpest_frame(&sharpness, 0, 3), (1, Some(5.0)));
+        assert_eq!(sharpest_frame(&sharpness, 2, 2), (3, Some(9.0)));
+        assert_eq!(sharpest_frame(&sharpness, 2, 1), (2, None));
+        assert_eq!(sharpest_frame(&[], 2, 3), (2, None));
+    }
 }

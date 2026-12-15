@@ -104,7 +104,7 @@ framecut -i clip.mp4 --sharpest-window 1
 | `-q, --quality <1-100>` | `90` | Quality for jpg/webp. WebP at 100 is lossless. |
 | `--sharpest-window <N>` | `3` | Frames after each cut compared by sharpness. `1` disables it. |
 | `--json` | off | Write `scenes.json` to the output directory. |
-| `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg. |
+| `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg in the detection pass. |
 | `--analysis-width <PX>` | `320` | Width of the detection stream. |
 | `--max-width <PX>` | original | Downscale exported frames to at most this width. |
 | `--hist-weight <FLOAT>` | `0.5` | Weight of the histogram term; block SAD gets the rest. |
@@ -152,6 +152,7 @@ one hour use `scene_0107_01h02m03s.jpg`. The 4-digit index keeps them in order.
 `frame` and `timestamp` belong to the exported frame. `cut_frame` and
 `cut_timestamp` mark where the scene starts. They differ when a sharper frame
 a few frames after the cut was chosen. `score` is `null` for the first scene.
+`sharpness` is measured at the analysis resolution.
 
 ### How it works
 
@@ -185,18 +186,22 @@ Then, in frame order:
    cooldown alone cannot catch a flash that happens long after the previous
    cut.
 
+7. **Sharpest frame.** The luma plane of each frame is filtered with the 3×3
+   Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. Among the first
+   `--sharpest-window` frames of each scene, the one with the highest variance
+   is exported. The window never extends past the end of the scene.
+
 Timestamps come from ffmpeg's `showinfo` filter, which a separate thread reads
 from ffmpeg's stderr, so variable frame-rate sources are timed correctly.
 
-**Pass 2: extraction.** For each scene, a second `ffmpeg` call seeks to the
-midpoint between the last frame of the previous scene and the cut. That
-position cannot round onto the wrong frame. The call decodes up to
-`--sharpest-window` frames at full or `--max-width` resolution (Lanczos
-scaling with accurate rounding). Each frame is converted to grayscale and
-filtered with the 3×3 Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. The frame with
-the highest variance, which is the sharpest, is encoded. The window never
-extends past the end of the scene. Scenes are processed in parallel
-(`--jobs`), and each worker holds at most two full-size frames at a time.
+**Pass 2: extraction.** Scenes whose frames share a GOP, or sit in nearby ones,
+are extracted by a single `ffmpeg` call, so the same frames are not decoded
+repeatedly. The call seeks to the midpoint between the first exported frame and
+the one before it, a position that cannot round onto the wrong frame, and
+outputs exactly one frame per scene at full or `--max-width` resolution.
+Lanczos scaling is only used when the size changes. Decoding runs on the CPU
+even with `--hwaccel`, since opening a GPU context for a few frames costs more
+than it saves. Groups are processed in parallel (`--jobs`).
 
 **Limitations.** Slow fades and long dissolves change little from one frame to
 the next and may stay under the threshold. Lower `--threshold` for that kind of
@@ -306,7 +311,7 @@ framecut -i clip.mp4 --sharpest-window 1
 | `-q, --quality <1-100>` | `90` | Calidad para jpg/webp. WebP con 100 es sin pérdida. |
 | `--sharpest-window <N>` | `3` | Frames tras cada corte que se comparan por nitidez. `1` lo desactiva. |
 | `--json` | no | Escribe `scenes.json` en el directorio de salida. |
-| `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg. |
+| `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg en la pasada de detección. |
 | `--analysis-width <PX>` | `320` | Ancho del stream de detección. |
 | `--max-width <PX>` | original | Reduce los frames exportados a este ancho como máximo. |
 | `--hist-weight <FLOAT>` | `0.5` | Peso del término de histograma; el SAD por bloques recibe el resto. |
@@ -324,7 +329,8 @@ dígitos mantiene el orden.
 En `scenes.json` (con `--json`), `frame` y `timestamp` corresponden al frame
 exportado, y `cut_frame` y `cut_timestamp` al inicio de la escena. Difieren
 cuando se eligió un frame más nítido unos frames después del corte. `score` es
-`null` en la primera escena. El formato completo aparece en la sección en
+`null` en la primera escena. `sharpness` se mide a la resolución de análisis.
+El formato completo aparece en la sección en
 inglés.
 
 ### Cómo funciona
@@ -362,19 +368,24 @@ Después, en orden de frames:
    se descarta. El enfriamiento por sí solo no detecta un flash que ocurre
    mucho después del corte anterior.
 
+7. **Frame más nítido.** El plano de luma de cada frame se filtra con el kernel
+   Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. Entre los primeros
+   `--sharpest-window` frames de cada escena se exporta el de mayor varianza.
+   La ventana nunca pasa del final de la escena.
+
 Los timestamps salen del filtro `showinfo` de FFmpeg, que se lee de stderr en
 paralelo, así que las fuentes con frame rate variable quedan bien
 sincronizadas.
 
-**Pasada 2: extracción.** Para cada escena, una segunda llamada a `ffmpeg` hace
-seek al punto medio entre el último frame de la escena anterior y el corte.
-Esa posición no puede redondear a un frame equivocado. La llamada decodifica
-hasta `--sharpest-window` frames a resolución completa o `--max-width`
-(escalado Lanczos con redondeo preciso). Cada frame se pasa a escala de grises
-y se filtra con el kernel Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. Se codifica
-el frame con mayor varianza, que es el más nítido. La ventana nunca pasa del
-final de la escena. Las escenas se procesan en paralelo (`--jobs`), y cada hilo
-retiene como máximo dos frames de tamaño completo a la vez.
+**Pasada 2: extracción.** Las escenas cuyos frames comparten GOP, o están en
+GOP cercanos, se extraen con una sola llamada a `ffmpeg`, así que no se
+decodifican los mismos frames varias veces. La llamada hace seek al punto medio
+entre el primer frame exportado y el anterior, una posición que no puede
+redondear a un frame equivocado, y emite exactamente un frame por escena a
+resolución completa o `--max-width`. El escalado Lanczos solo se usa cuando
+cambia el tamaño. La decodificación se hace en CPU incluso con `--hwaccel`,
+porque abrir un contexto de GPU para unos pocos frames cuesta más de lo que
+ahorra. Los grupos se procesan en paralelo (`--jobs`).
 
 **Limitaciones.** Los fundidos lentos y los encadenados largos cambian poco de
 un frame a otro y pueden quedar bajo el umbral. Con ese tipo de material, baja

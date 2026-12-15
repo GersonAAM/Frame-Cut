@@ -12,7 +12,7 @@ use indicatif::{ProgressBar, ProgressStyle};
 use cli::Cli;
 use framecut::decoder::FfmpegTools;
 use framecut::exporter::{self, ExportSettings, OutputFormat, ReportSettings};
-use framecut::{detect_scenes, DetectionOptions};
+use framecut::{detect_scenes_with_info, DetectionOptions};
 
 fn main() {
     let cli = Cli::parse();
@@ -39,7 +39,6 @@ fn run(cli: Cli) -> Result<()> {
     let writing_stdout = cli.json_out.as_deref() == Some(Path::new("-"));
 
     // Probe upfront so we can display video info and initialize the progress bar.
-    let ffmpeg_version = tools.verify()?;
     let info = framecut::decoder::probe(&tools, &cli.input)
         .with_context(|| format!("could not probe {}", cli.input.display()))?;
     let (aw, ah) = info.analysis_size(cli.analysis_width);
@@ -56,7 +55,6 @@ fn run(cli: Cli) -> Result<()> {
     }
 
     if !cli.quiet {
-        eprintln!("{ffmpeg_version}");
         eprintln!(
             "input: {} | {} {}x{} @ {:.3} fps{}{}",
             cli.input.display(),
@@ -98,9 +96,14 @@ fn run(cli: Cli) -> Result<()> {
         flash_len: cli.flash_len,
         hist_weight: cli.hist_weight,
         analysis_width: cli.analysis_width,
-        sharpest_window: cli.sharpest_window,
+        // Without image export there is no frame to choose.
+        sharpest_window: if cli.json_only {
+            1
+        } else {
+            cli.sharpest_window
+        },
     };
-    let detection = detect_scenes(&cli.input, &opts, Some(&analyze_pb))?;
+    let detection = detect_scenes_with_info(&cli.input, info, &opts, Some(&analyze_pb))?;
 
     let exported = if cli.json_only {
         exporter::scenes_without_export(&detection.scenes)
@@ -114,6 +117,7 @@ fn run(cli: Cli) -> Result<()> {
             quality: cli.quality,
             width: ew,
             height: eh,
+            resize: !detection.info.is_native_size(ew, eh),
         };
         let progress = make_bar(detection.scenes.len() as u64, "export", "scenes", cli.quiet);
         let res = exporter::export_all(&detection.scenes, &settings, jobs, &progress)?;

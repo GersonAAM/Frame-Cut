@@ -1,5 +1,4 @@
-//! Full-quality frame extraction, sharpest-frame selection, parallel image
-//! encoding and the JSON report.
+//! Full-quality frame extraction, parallel image encoding and the JSON report.
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -14,7 +13,13 @@ use rayon::prelude::*;
 use serde::Serialize;
 
 use crate::decoder::{FfmpegTools, FrameStream, VideoInfo};
-use crate::detector::{laplacian_variance, rgb_to_luma, ScoreParts};
+use crate::detector::ScoreParts;
+
+/// Frames worth decoding and discarding to reach the next GOP instead of starting
+/// another ffmpeg process.
+const MERGE_GAP_FRAMES: u64 = 48;
+/// Maximum number of scenes extracted by one ffmpeg process.
+const MAX_GROUP_SCENES: usize = 64;
 
 /// Supported output image formats for exported keyframes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize)]
@@ -50,11 +55,16 @@ pub struct SceneJob {
     pub end_pts: f64,
     /// Score of the cut that opened the scene (`None` for the first scene).
     pub score: Option<ScoreParts>,
-    /// Seek position that lands exactly on `start_frame`.
+    /// Frame to export: the sharpest one of the window that starts at `start_frame`.
+    pub frame: u64,
+    /// Timestamp of `frame`, in seconds.
+    pub frame_pts: f64,
+    /// Laplacian variance of `frame` at analysis resolution (`None` if not evaluated).
+    pub sharpness: Option<f64>,
+    /// Seek position that lands exactly on `frame`.
     pub seek: f64,
-    /// Timestamps of the candidate frames for the sharpness window,
-    /// starting at `start_frame`.
-    pub window_pts: Vec<f64>,
+    /// Source keyframe from which `frame` is decoded.
+    pub gop_start: u64,
 }
 
 /// Settings shared by every export.
@@ -67,6 +77,8 @@ pub struct ExportSettings {
     pub quality: u8,
     pub width: u32,
     pub height: u32,
+    /// Whether the export size differs from the decoded frame size.
+    pub resize: bool,
 }
 
 /// Metadata of a detected or exported scene, as written to `scenes.json`.
@@ -84,7 +96,7 @@ pub struct ExportedScene {
     pub score: Option<f32>,
     pub hist_diff: Option<f32>,
     pub spatial_diff: Option<f32>,
-    /// Laplacian variance of the exported frame; `null` when the window is 1 or in `--json-only` mode.
+    /// Laplacian variance of the exported frame at analysis resolution; `null` when the window is 1 or in `--json-only` mode.
     pub sharpness: Option<f64>,
     pub end_frame: u64,
     pub end_timestamp: String,
@@ -118,84 +130,116 @@ pub fn scenes_without_export(scenes: &[SceneJob]) -> Vec<ExportedScene> {
         .collect()
 }
 
-/// Exports all scenes using `jobs` worker threads. Results are sorted by scene index.
+/// Exports all scenes using `jobs` worker threads. Scenes that are close together
+/// share one ffmpeg process. Results are sorted by scene index.
 pub fn export_all(
     scenes: &[SceneJob],
     settings: &ExportSettings,
     jobs: usize,
     progress: &ProgressBar,
 ) -> Result<Vec<ExportedScene>> {
+    let jobs = jobs.max(1);
+    let groups = group_scenes(scenes, jobs);
+    // With fewer groups than workers, each group encodes several frames at once.
+    let batch = jobs.div_ceil(groups.len().max(1));
     let pool = rayon::ThreadPoolBuilder::new()
-        .num_threads(jobs.max(1))
+        .num_threads(jobs)
         .thread_name(|i| format!("export-{i}"))
         .build()
         .context("could not create the export thread pool")?;
 
-    let mut results = pool.install(|| {
-        scenes
+    let exported = pool.install(|| {
+        groups
             .par_iter()
-            .map(|job| {
-                let res = export_scene(job, settings)
-                    .with_context(|| format!("failed to export scene {}", job.index));
-                progress.inc(1);
-                res
-            })
+            .map(|group| export_group(group, settings, batch, progress))
             .collect::<Result<Vec<_>>>()
     })?;
+
+    let mut results: Vec<ExportedScene> = exported.into_iter().flatten().collect();
 
     results.sort_by_key(|s| s.index);
     Ok(results)
 }
 
-/// Extracts the candidate frames of one scene at full quality, keeps the
-/// sharpest one and writes it to disk.
-pub fn export_scene(job: &SceneJob, settings: &ExportSettings) -> Result<ExportedScene> {
-    let count = job.window_pts.len().max(1);
-    let evaluate = count > 1;
-    let (w, h) = (settings.width as usize, settings.height as usize);
+/// Splits the scenes into runs that are extracted by a single ffmpeg process.
+///
+/// Scenes whose frames depend on the same GOP stay together, since separate
+/// processes would decode it repeatedly. Neighbouring GOPs are merged too while
+/// the gap is short and there is still enough work for every worker.
+fn group_scenes(scenes: &[SceneJob], jobs: usize) -> Vec<&[SceneJob]> {
+    let share = scenes.len().div_ceil(jobs.max(1));
+    let mut groups = Vec::new();
+    let mut first = 0;
+    for i in 1..scenes.len() {
+        let (prev, cur) = (&scenes[i - 1], &scenes[i]);
+        let len = i - first;
+        let same_gop = cur.gop_start <= prev.frame;
+        let near = cur.gop_start.saturating_sub(prev.frame) <= MERGE_GAP_FRAMES;
+        if len >= MAX_GROUP_SCENES || !(same_gop || (near && len < share)) {
+            groups.push(&scenes[first..i]);
+            first = i;
+        }
+    }
+    if first < scenes.len() {
+        groups.push(&scenes[first..]);
+    }
+    groups
+}
 
+/// Extracts one full-quality frame per scene of `group` with a single ffmpeg
+/// process and writes them to disk, encoding up to `batch` frames in parallel.
+fn export_group(
+    group: &[SceneJob],
+    settings: &ExportSettings,
+    batch: usize,
+    progress: &ProgressBar,
+) -> Result<Vec<ExportedScene>> {
+    let first = &group[0];
+    let offsets: Vec<u64> = group.iter().map(|job| job.frame - first.frame).collect();
     let mut stream = FrameStream::extraction(
         &settings.tools,
         &settings.input,
-        job.seek,
-        count,
+        first.seek,
+        &offsets,
         settings.width,
         settings.height,
+        settings.resize,
     )?;
 
-    let mut best: Option<(usize, f64, Vec<u8>)> = None;
-    let mut offset = 0usize;
-    while offset < count {
-        let Some(frame) = stream.next_frame()? else {
-            break;
-        };
-        let sharpness = if evaluate {
-            laplacian_variance(&rgb_to_luma(&frame.data), w, h)
-        } else {
-            0.0
-        };
-        if best.as_ref().map_or(true, |(_, s, _)| sharpness > *s) {
-            best = Some((offset, sharpness, frame.data));
+    let mut exported = Vec::with_capacity(group.len());
+    for chunk in group.chunks(batch.max(1)) {
+        let mut frames = Vec::with_capacity(chunk.len());
+        for job in chunk {
+            let Some(frame) = stream.next_frame()? else {
+                stream
+                    .finish()
+                    .with_context(|| format!("failed to export scene {}", job.index))?;
+                bail!(
+                    "failed to export scene {}: ffmpeg returned no frame at {} (frame {})",
+                    job.index,
+                    format_timestamp(job.frame_pts),
+                    job.frame
+                );
+            };
+            frames.push((job, frame.data));
         }
-        offset += 1;
+        let written = frames
+            .par_iter()
+            .map(|(job, pixels)| {
+                let res = write_scene(job, pixels, settings)
+                    .with_context(|| format!("failed to export scene {}", job.index));
+                progress.inc(1);
+                res
+            })
+            .collect::<Result<Vec<_>>>()?;
+        exported.extend(written);
     }
     stream.finish()?;
+    Ok(exported)
+}
 
-    let Some((best_offset, sharpness, pixels)) = best else {
-        bail!(
-            "ffmpeg returned no frame at {} (frame {})",
-            format_timestamp(job.start_pts),
-            job.start_frame
-        );
-    };
-
-    let frame = job.start_frame + best_offset as u64;
-    let seconds = job
-        .window_pts
-        .get(best_offset)
-        .copied()
-        .unwrap_or(job.start_pts);
-
+/// Encodes the frame chosen for a scene and returns its metadata.
+fn write_scene(job: &SceneJob, pixels: &[u8], settings: &ExportSettings) -> Result<ExportedScene> {
     let file_name = format!(
         "{}.{}",
         file_stem(job.index, job.start_pts),
@@ -204,7 +248,7 @@ pub fn export_scene(job: &SceneJob, settings: &ExportSettings) -> Result<Exporte
     let path = settings.out_dir.join(&file_name);
     write_image(
         &path,
-        &pixels,
+        pixels,
         settings.width,
         settings.height,
         settings.format,
@@ -214,15 +258,15 @@ pub fn export_scene(job: &SceneJob, settings: &ExportSettings) -> Result<Exporte
 
     Ok(ExportedScene {
         index: job.index,
-        frame,
-        timestamp: format_timestamp(seconds),
-        seconds: round_ms(seconds),
+        frame: job.frame,
+        timestamp: format_timestamp(job.frame_pts),
+        seconds: round_ms(job.frame_pts),
         cut_frame: job.start_frame,
         cut_timestamp: format_timestamp(job.start_pts),
         score: job.score.map(|s| round4(s.combined)),
         hist_diff: job.score.map(|s| round4(s.hist)),
         spatial_diff: job.score.map(|s| round4(s.spatial)),
-        sharpness: evaluate.then(|| (sharpness * 100.0).round() / 100.0),
+        sharpness: job.sharpness.map(|s| (s * 100.0).round() / 100.0),
         end_frame: job.end_frame,
         end_timestamp: format_timestamp(job.end_pts),
         end_seconds: round_ms(job.end_pts),
@@ -431,6 +475,48 @@ mod tests {
         assert_eq!(file_stem(1, 12.9), "scene_0001_00m12s");
         assert_eq!(file_stem(42, 754.0), "scene_0042_12m34s");
         assert_eq!(file_stem(7, 3723.0), "scene_0007_01h02m03s");
+    }
+
+    fn job(index: usize, frame: u64, gop_start: u64) -> SceneJob {
+        SceneJob {
+            index,
+            start_frame: frame,
+            start_pts: 0.0,
+            end_frame: frame + 1,
+            end_pts: 0.0,
+            score: None,
+            frame,
+            frame_pts: 0.0,
+            sharpness: None,
+            seek: 0.0,
+            gop_start,
+        }
+    }
+
+    fn group_sizes(scenes: &[SceneJob], jobs: usize) -> Vec<usize> {
+        group_scenes(scenes, jobs).iter().map(|g| g.len()).collect()
+    }
+
+    #[test]
+    fn groups_scenes_by_gop() {
+        // Three scenes in one GOP, a nearby GOP and a distant one.
+        let scenes = [
+            job(1, 0, 0),
+            job(2, 60, 0),
+            job(3, 200, 0),
+            job(4, 260, 240),
+            job(5, 900, 890),
+        ];
+        assert_eq!(group_sizes(&scenes, 1), vec![4, 1]);
+        // With more workers, neighbouring GOPs are extracted in parallel.
+        assert_eq!(group_sizes(&scenes, 4), vec![3, 1, 1]);
+        assert!(group_sizes(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn groups_have_a_maximum_size() {
+        let scenes: Vec<SceneJob> = (0..100).map(|i| job(i + 1, i as u64 * 20, 0)).collect();
+        assert_eq!(group_sizes(&scenes, 4), vec![64, 36]);
     }
 
     #[test]

@@ -54,7 +54,7 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub json_out: Option<PathBuf>,
 
-    /// Enable FFmpeg hardware-accelerated decoding (-hwaccel auto).
+    /// Enable FFmpeg hardware-accelerated decoding (-hwaccel auto) in the detection pass.
     #[arg(long)]
     pub hwaccel: bool,
 

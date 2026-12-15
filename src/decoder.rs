@@ -91,13 +91,6 @@ pub struct FfmpegTools {
 }
 
 impl FfmpegTools {
-    /// Checks that both binaries can be executed and returns ffmpeg's version line.
-    pub fn verify(&self) -> Result<String> {
-        let ffmpeg_version = version_line(&self.ffmpeg, Tool::Ffmpeg)?;
-        version_line(&self.ffprobe, Tool::Ffprobe)?;
-        Ok(ffmpeg_version)
-    }
-
     fn program(&self, tool: Tool) -> &Path {
         match tool {
             Tool::Ffmpeg => &self.ffmpeg,
@@ -135,28 +128,6 @@ fn spawn_error(program: &Path, tool: Tool, err: io::Error) -> DecoderError {
     }
 }
 
-fn version_line(program: &Path, tool: Tool) -> Result<String> {
-    let out = base_command(program)
-        .arg("-version")
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .output()
-        .map_err(|e| spawn_error(program, tool, e))?;
-    if !out.status.success() {
-        return Err(DecoderError::ToolFailed {
-            program: program.display().to_string(),
-            status: out.status.to_string(),
-            stderr: String::from_utf8_lossy(&out.stderr).trim().to_string(),
-        });
-    }
-    Ok(String::from_utf8_lossy(&out.stdout)
-        .lines()
-        .next()
-        .unwrap_or_default()
-        .trim()
-        .to_string())
-}
-
 // ---------------------------------------------------------------------------
 // Probing
 // ---------------------------------------------------------------------------
@@ -189,6 +160,16 @@ impl VideoInfo {
     /// Size of the low-resolution analysis stream for a requested width.
     pub fn analysis_size(&self, requested_width: u32) -> (u32, u32) {
         scaled_size(self.width, self.height, requested_width)
+    }
+
+    /// Whether decoded frames already have this size, so no resizing is needed.
+    pub fn is_native_size(&self, width: u32, height: u32) -> bool {
+        let native = if self.rotation == 90 || self.rotation == 270 {
+            (self.coded_height, self.coded_width)
+        } else {
+            (self.coded_width, self.coded_height)
+        };
+        (width, height) == native
     }
 
     /// Size of exported frames, optionally capped to `max_width`.
@@ -381,6 +362,8 @@ pub struct DecodedFrame {
     pub index: u64,
     /// Presentation time in seconds, when ffmpeg reported it.
     pub pts: Option<f64>,
+    /// Whether the frame is a keyframe in the source, when ffmpeg reported it.
+    pub keyframe: bool,
     /// Packed RGB24 pixels, `width * height * 3` bytes.
     pub data: Vec<u8>,
 }
@@ -394,7 +377,7 @@ pub struct FrameStream {
     frame_size: usize,
     width: u32,
     height: u32,
-    pts_rx: Option<Receiver<f64>>,
+    info_rx: Option<Receiver<FrameInfo>>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
     program: String,
@@ -407,7 +390,11 @@ impl FrameStream {
     /// real presentation time, taken from ffmpeg's `showinfo` filter, so variable
     /// frame-rate inputs are timed correctly.
     pub fn analysis(tools: &FfmpegTools, input: &Path, width: u32, height: u32) -> Result<Self> {
-        let mut args = common_input_args(tools, "info");
+        let mut args = common_input_args("info");
+        if tools.hwaccel {
+            args.push("-hwaccel".into());
+            args.push("auto".into());
+        }
         args.push("-i".into());
         args.push(input.as_os_str().to_owned());
         args.extend(output_args(&format!(
@@ -416,17 +403,24 @@ impl FrameStream {
         Self::spawn(tools, args, width, height, true)
     }
 
-    /// Opens a full-quality stream of `count` frames starting at the first frame
-    /// whose timestamp is at or after `seek` seconds.
+    /// Opens a full-quality stream that seeks to `seek` seconds and outputs only
+    /// the frames at the given `offsets`, counted from the first frame at or
+    /// after that position. `offsets` must be strictly increasing. `resize`
+    /// tells whether `width`x`height` differs from the decoded frame size.
+    ///
+    /// Decoding always runs on the CPU: these are short bursts, where opening a
+    /// hardware context costs more than it saves and concurrent sessions may
+    /// exceed the driver limit.
     pub fn extraction(
         tools: &FfmpegTools,
         input: &Path,
         seek: f64,
-        count: usize,
+        offsets: &[u64],
         width: u32,
         height: u32,
+        resize: bool,
     ) -> Result<Self> {
-        let mut args = common_input_args(tools, "error");
+        let mut args = common_input_args("error");
         if seek > 0.0 {
             args.push("-ss".into());
             args.push(format!("{seek:.6}").into());
@@ -434,9 +428,13 @@ impl FrameStream {
         args.push("-i".into());
         args.push(input.as_os_str().to_owned());
         args.push("-frames:v".into());
-        args.push(count.max(1).to_string().into());
+        args.push(offsets.len().to_string().into());
+        // Without resizing, `scale` only converts the pixel format, so the costlier
+        // Lanczos kernel is pointless.
+        let kernel = if resize { "lanczos" } else { "bicubic" };
         args.extend(output_args(&format!(
-            "scale={width}:{height}:flags=lanczos+accurate_rnd+full_chroma_int,format=rgb24"
+            "{},scale={width}:{height}:flags={kernel}+accurate_rnd+full_chroma_int,format=rgb24",
+            select_filter(offsets)
         )));
         Self::spawn(tools, args, width, height, false)
     }
@@ -446,7 +444,7 @@ impl FrameStream {
         args: Vec<OsString>,
         width: u32,
         height: u32,
-        parse_pts: bool,
+        parse_info: bool,
     ) -> Result<Self> {
         let program = tools.program(Tool::Ffmpeg);
         let mut child = base_command(program)
@@ -461,7 +459,7 @@ impl FrameStream {
         let stderr = child.stderr.take().expect("stderr is piped");
 
         let stderr_tail = Arc::new(Mutex::new(VecDeque::with_capacity(STDERR_TAIL_LINES)));
-        let (pts_tx, pts_rx) = mpsc::channel();
+        let (info_tx, info_rx) = mpsc::channel();
         let tail = Arc::clone(&stderr_tail);
         let stderr_thread = thread::Builder::new()
             .name("ffmpeg-stderr".into())
@@ -476,10 +474,10 @@ impl FrameStream {
                     }
                     let text = String::from_utf8_lossy(&line);
                     let text = text.trim_end();
-                    if parse_pts {
-                        if let Some(pts) = parse_showinfo_pts(text) {
+                    if parse_info {
+                        if let Some(info) = parse_showinfo(text) {
                             // The receiver may be gone if the consumer stopped early.
-                            let _ = pts_tx.send(pts);
+                            let _ = info_tx.send(info);
                             continue;
                         }
                         if text.starts_with("[Parsed_showinfo") {
@@ -506,7 +504,7 @@ impl FrameStream {
             frame_size,
             width,
             height,
-            pts_rx: parse_pts.then_some(pts_rx),
+            info_rx: parse_info.then_some(info_rx),
             stderr_thread: Some(stderr_thread),
             stderr_tail,
             program: program.display().to_string(),
@@ -536,12 +534,12 @@ impl FrameStream {
             return Ok(None);
         }
 
-        let pts = match &self.pts_rx {
+        let info = match &self.info_rx {
             Some(rx) => match rx.recv_timeout(PTS_WAIT) {
-                Ok(pts) => Some(pts),
+                Ok(info) => Some(info),
                 Err(RecvTimeoutError::Timeout) | Err(RecvTimeoutError::Disconnected) => {
                     // Timestamps are no longer in sync with frames; stop using them.
-                    self.pts_rx = None;
+                    self.info_rx = None;
                     None
                 }
             },
@@ -550,7 +548,12 @@ impl FrameStream {
 
         let index = self.frames_read;
         self.frames_read += 1;
-        Ok(Some(DecodedFrame { index, pts, data }))
+        Ok(Some(DecodedFrame {
+            index,
+            pts: info.map(|i| i.pts),
+            keyframe: info.is_some_and(|i| i.keyframe),
+            data,
+        }))
     }
 
     /// Waits for ffmpeg to exit and reports a failure with its last stderr lines.
@@ -592,8 +595,8 @@ impl Drop for FrameStream {
     }
 }
 
-fn common_input_args(tools: &FfmpegTools, loglevel: &str) -> Vec<OsString> {
-    let mut args: Vec<OsString> = [
+fn common_input_args(loglevel: &str) -> Vec<OsString> {
+    [
         "-hide_banner",
         "-nostdin",
         "-nostats",
@@ -602,12 +605,13 @@ fn common_input_args(tools: &FfmpegTools, loglevel: &str) -> Vec<OsString> {
     ]
     .iter()
     .map(OsString::from)
-    .collect();
-    if tools.hwaccel {
-        args.push("-hwaccel".into());
-        args.push("auto".into());
-    }
-    args
+    .collect()
+}
+
+/// `select` filter that keeps only the frames at the given offsets.
+fn select_filter(offsets: &[u64]) -> String {
+    let terms: Vec<String> = offsets.iter().map(|n| format!("eq(n,{n})")).collect();
+    format!("select='{}'", terms.join("+"))
 }
 
 fn output_args(filter: &str) -> Vec<OsString> {
@@ -647,15 +651,26 @@ fn read_full<R: Read>(reader: &mut R, buf: &mut [u8]) -> io::Result<usize> {
     Ok(filled)
 }
 
-/// Extracts `pts_time` from a `showinfo` frame line such as
+/// Per-frame metadata reported by `showinfo`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct FrameInfo {
+    pts: f64,
+    keyframe: bool,
+}
+
+/// Extracts `pts_time` and `iskey` from a `showinfo` frame line such as
 /// `[Parsed_showinfo_2 @ 0x..] n:  12 pts:  12 pts_time:0.48 duration: ...`.
-fn parse_showinfo_pts(line: &str) -> Option<f64> {
+fn parse_showinfo(line: &str) -> Option<FrameInfo> {
     if !line.starts_with("[Parsed_showinfo") || !line.contains(" n:") {
         return None;
     }
     let rest = &line[line.find("pts_time:")? + "pts_time:".len()..];
     let token = rest.split_whitespace().next()?;
-    token.parse::<f64>().ok().filter(|v| v.is_finite())
+    let pts = token.parse::<f64>().ok().filter(|v| v.is_finite())?;
+    Some(FrameInfo {
+        pts,
+        keyframe: rest.contains(" iskey:1"),
+    })
 }
 
 #[cfg(test)]
@@ -673,13 +688,27 @@ mod tests {
 
     #[test]
     fn parses_showinfo_lines() {
-        let line = "[Parsed_showinfo_2 @ 0x7fc5b8010a40] n:   2 pts:      2 pts_time:0.08    duration:      1";
-        assert_eq!(parse_showinfo_pts(line), Some(0.08));
+        let line = "[Parsed_showinfo_2 @ 0x7fc5b8010a40] n:   2 pts:      2 pts_time:0.08    duration:      1 i:P iskey:1 type:I";
         assert_eq!(
-            parse_showinfo_pts("[Parsed_showinfo_2 @ 0x1] color_range:tv"),
+            parse_showinfo(line),
+            Some(FrameInfo {
+                pts: 0.08,
+                keyframe: true
+            })
+        );
+        let line = line.replace("iskey:1 type:I", "iskey:0 type:P");
+        assert!(!parse_showinfo(&line).unwrap().keyframe);
+        assert_eq!(
+            parse_showinfo("[Parsed_showinfo_2 @ 0x1] color_range:tv"),
             None
         );
-        assert_eq!(parse_showinfo_pts("frame=  10 fps=0.0"), None);
+        assert_eq!(parse_showinfo("frame=  10 fps=0.0"), None);
+    }
+
+    #[test]
+    fn builds_select_filter() {
+        assert_eq!(select_filter(&[0]), "select='eq(n,0)'");
+        assert_eq!(select_filter(&[0, 37]), "select='eq(n,0)+eq(n,37)'");
     }
 
     #[test]
@@ -697,6 +726,8 @@ mod tests {
             video_info_from_probe(serde_json::from_str(json).unwrap(), Path::new("x")).unwrap();
         assert_eq!(info.rotation, 270);
         assert_eq!((info.width, info.height), (1080, 1920));
+        assert!(info.is_native_size(1080, 1920));
+        assert!(!info.is_native_size(540, 960));
         assert_eq!(info.estimated_frames(), Some(300));
         assert_eq!(info.duration, Some(10.0));
 
@@ -706,6 +737,7 @@ mod tests {
             video_info_from_probe(serde_json::from_str(json).unwrap(), Path::new("x")).unwrap();
         assert_eq!(info.rotation, 180);
         assert_eq!((info.width, info.height), (768, 576));
+        assert!(!info.is_native_size(768, 576));
         assert_eq!(info.estimated_frames(), None);
     }
 
