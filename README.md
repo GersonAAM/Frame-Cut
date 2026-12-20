@@ -14,6 +14,8 @@ report of every cut.
 
 - Native Rust detection engine: HSV histogram distance + block SAD, combined
   into a weighted `scene_score` in `[0, 1]`.
+- Gradual transition detection (`-s, --transition-sensitivity`) for fades and
+  dissolves, waiting for the incoming shot to settle before picking a keyframe.
 - Temporal cooldown (`--min-scene-len`) and flash suppression (`--flash-len`)
   against strobes, lightning and camera flashes.
 - Sharpest-frame selection: the first *K* frames of each scene are compared by
@@ -80,24 +82,25 @@ Run the tests with `cargo test`.
 ### Usage
 
 ```bash
-# Defaults: jpg, quality 90, threshold 0.32, min scene 0.5 s, output ./scenes
+# Defaults: jpg, quality 90, threshold 0.32, transitions 0.5, min scene 0.5 s, output ./scenes
 framecut -i movie.mp4
 
 # WebP at quality 80, JSON report, hardware decoding
 framecut -i movie.mkv -o frames -f webp -q 80 --json --hwaccel
 
-# More sensitive, longer minimum scene, thumbnails at most 1280 px wide
-framecut -i trailer.mov -o thumbs -t 0.25 --min-scene-len 1.0 --max-width 1280
+# More sensitive cuts and dissolves, longer minimum scene, thumbnails at most 1280 px wide
+framecut -i trailer.mov -o thumbs -t 0.25 -s 0.75 --min-scene-len 1.0 --max-width 1280
 
-# Disable the sharpness analysis (exports the exact cut frame)
-framecut -i clip.mp4 --sharpest-window 1
+# Hard cuts only (disable fade/dissolve detection) and exact cut frame
+framecut -i clip.mp4 -s 0 --sharpest-window 1
 ```
 
 | Option | Default | Description |
 |---|---|---|
 | `-i, --input <PATH>` | (required) | Input video. |
 | `-o, --output <DIR>` | `scenes` | Output directory, created if missing. |
-| `-t, --threshold <FLOAT>` | `0.32` | Hybrid score needed to start a new scene (0.0-1.0). Lower means more cuts. |
+| `-t, --threshold <FLOAT>` | `0.32` | Hybrid score needed to start a new scene on a hard cut (0.0-1.0). Lower means more cuts. |
+| `-s, --transition-sensitivity <FLOAT>` | `0.5` | Sensitivity to gradual transitions such as fades and dissolves (0.0-1.0). Higher detects subtler/slower transitions; `0` disables. |
 | `--min-scene-len <SECONDS>` | `0.5` | Minimum time between two cuts. |
 | `--flash-len <SECONDS>` | `0.2` | A cut whose image returns to the previous shot within this time is discarded (0 disables). |
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` or `webp`. |
@@ -126,7 +129,7 @@ one hour use `scene_0107_01h02m03s.jpg`. The 4-digit index keeps them in order.
   "version": "0.1.0",
   "input": "movie.mp4",
   "video": { "width": 1920, "height": 1080, "fps": 23.976, "duration": 5400.2, "codec": "h264", "rotation": 0, "...": "..." },
-  "settings": { "threshold": 0.32, "min_scene_len": 0.5, "flash_len": 0.2, "sharpest_window": 3, "...": "..." },
+  "settings": { "threshold": 0.32, "transition_sensitivity": 0.5, "min_scene_len": 0.5, "flash_len": 0.2, "sharpest_window": 3, "...": "..." },
   "total_frames": 129480,
   "scene_count": 1312,
   "scenes": [
@@ -180,13 +183,19 @@ Then, in frame order:
 5. **Threshold and cooldown.** A frame with `score ≥ threshold` opens a new
    scene, unless the previous cut was less than `--min-scene-len` seconds
    earlier.
-6. **Flash suppression.** A new cut stays pending for `--flash-len` seconds.
+6. **Gradual transitions.** When `--transition-sensitivity` is above `0`,
+   sampled lookback anchors from the current scene are compared against the
+   current frame using HSV histogram distance and coarse macro-block brightness
+   (which ignores minor camera drift). Once multi-frame progression crosses the
+   sensitivity threshold, the detector tracks the transition until the incoming
+   shot settles so the exported keyframe is not taken mid-dissolve, cancelling
+   it if the image reverts to the outgoing shot.
+7. **Flash suppression.** A new cut stays pending for `--flash-len` seconds.
    If a frame inside that window looks like the last frame before the cut
-   again (score below the threshold), the cut was a flash and is dropped. The
-   cooldown alone cannot catch a flash that happens long after the previous
-   cut.
+   again, the cut was a flash and is dropped. The cooldown alone cannot catch a
+   flash that happens long after the previous cut.
 
-7. **Sharpest frame.** The luma plane of each frame is filtered with the 3×3
+8. **Sharpest frame.** The luma plane of each frame is filtered with the 3×3
    Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. Among the first
    `--sharpest-window` frames of each scene, the one with the highest variance
    is exported. The window never extends past the end of the scene.
@@ -203,10 +212,11 @@ Lanczos scaling is only used when the size changes. Decoding runs on the CPU
 even with `--hwaccel`, since opening a GPU context for a few frames costs more
 than it saves. Groups are processed in parallel (`--jobs`).
 
-**Limitations.** Slow fades and long dissolves change little from one frame to
-the next and may stay under the threshold. Lower `--threshold` for that kind of
-material. Very fast whip pans can look like cuts. Raise `--min-scene-len` or
-the threshold if they do.
+**Limitations.** Very long multi-second dissolves (> 2–3 s) or dissolves
+between shots with nearly identical palettes and brightness may need a higher
+`--transition-sensitivity` (up to `1.0`). Very fast whip pans can look like
+cuts; raise `--min-scene-len`, raise `--threshold`, or lower
+`--transition-sensitivity` if they do.
 
 ### Library
 
@@ -247,6 +257,9 @@ Released under the MIT License. See [LICENSE](LICENSE).
 
 - Motor de detección nativo en Rust: diferencia de histograma HSV + SAD por
   bloques, combinados en un `scene_score` ponderado en `[0, 1]`.
+- Detección de transiciones graduales (`-s, --transition-sensitivity`) para
+  fundidos y encadenados (*dissolves*), esperando a que el nuevo plano se
+  estabilice antes de elegir el fotograma clave.
 - Enfriamiento temporal (`--min-scene-len`) y supresión de flashes
   (`--flash-len`) contra estroboscopios, relámpagos y flashes de cámara.
 - Selección del fotograma más nítido: compara los primeros *K* frames de cada
@@ -314,24 +327,25 @@ Los tests se ejecutan con `cargo test`.
 ### Uso
 
 ```bash
-# Valores por defecto: jpg, calidad 90, umbral 0.32, escena mínima 0.5 s, salida ./scenes
+# Valores por defecto: jpg, calidad 90, umbral 0.32, transiciones 0.5, escena mínima 0.5 s, salida ./scenes
 framecut -i pelicula.mp4
 
 # WebP calidad 80, reporte JSON, decodificación por hardware
 framecut -i pelicula.mkv -o frames -f webp -q 80 --json --hwaccel
 
-# Más sensible, escenas más largas, miniaturas de máximo 1280 px de ancho
-framecut -i trailer.mov -o miniaturas -t 0.25 --min-scene-len 1.0 --max-width 1280
+# Mayor sensibilidad en cortes y transiciones, escenas más largas, miniaturas de máximo 1280 px
+framecut -i trailer.mov -o miniaturas -t 0.25 -s 0.75 --min-scene-len 1.0 --max-width 1280
 
-# Sin análisis de nitidez (exporta el frame exacto del corte)
-framecut -i clip.mp4 --sharpest-window 1
+# Solo cortes directos (desactiva fundidos/dissolves) y sin análisis de nitidez
+framecut -i clip.mp4 -s 0 --sharpest-window 1
 ```
 
 | Opción | Por defecto | Descripción |
 |---|---|---|
 | `-i, --input <PATH>` | (obligatorio) | Video de entrada. |
 | `-o, --output <DIR>` | `scenes` | Directorio de salida; se crea si no existe. |
-| `-t, --threshold <FLOAT>` | `0.32` | Puntuación híbrida necesaria para iniciar una escena (0.0-1.0). Más bajo detecta más cortes. |
+| `-t, --threshold <FLOAT>` | `0.32` | Puntuación híbrida necesaria para iniciar una escena en un corte directo (0.0-1.0). Más bajo detecta más cortes. |
+| `-s, --transition-sensitivity <FLOAT>` | `0.5` | Sensibilidad para transiciones graduales como fundidos y *dissolves* (0.0-1.0). Más alto detecta transiciones más sutiles o lentas; `0` lo desactiva. |
 | `--min-scene-len <SEGUNDOS>` | `0.5` | Tiempo mínimo entre dos cortes. |
 | `--flash-len <SEGUNDOS>` | `0.2` | Se descarta el corte si la imagen vuelve al plano anterior dentro de este tiempo (0 lo desactiva). |
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` o `webp`. |
@@ -389,13 +403,19 @@ Después, en orden de frames:
 5. **Umbral y enfriamiento.** Un frame con `score ≥ threshold` abre una escena
    nueva, salvo que el corte anterior esté a menos de `--min-scene-len`
    segundos.
-6. **Supresión de flashes.** Cada corte nuevo queda pendiente durante
+6. **Transiciones graduales.** Cuando `--transition-sensitivity` es mayor que
+   `0`, se comparan puntos de referencia recientes de la escena actual contra
+   el frame actual combinando distancia de histograma HSV y brillo medio por
+   macrobloques (que ignora pequeños desplazamientos de cámara). Al superar el
+   umbral de sensibilidad tras varios pasos graduales, el detector espera a que
+   el plano entrante se estabilice para no exportar un frame a mitad del
+   encadenado, y descarta la transición si la imagen vuelve al plano anterior.
+7. **Supresión de flashes.** Cada corte nuevo queda pendiente durante
    `--flash-len` segundos. Si en esa ventana algún frame vuelve a parecerse al
-   último frame anterior al corte (puntuación bajo el umbral), era un flash y
-   se descarta. El enfriamiento por sí solo no detecta un flash que ocurre
-   mucho después del corte anterior.
+   último frame anterior al corte, era un flash y se descarta. El enfriamiento
+   por sí solo no detecta un flash que ocurre mucho después del corte anterior.
 
-7. **Frame más nítido.** El plano de luma de cada frame se filtra con el kernel
+8. **Frame más nítido.** El plano de luma de cada frame se filtra con el kernel
    Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. Entre los primeros
    `--sharpest-window` frames de cada escena se exporta el de mayor varianza.
    La ventana nunca pasa del final de la escena.
@@ -414,10 +434,11 @@ cambia el tamaño. La decodificación se hace en CPU incluso con `--hwaccel`,
 porque abrir un contexto de GPU para unos pocos frames cuesta más de lo que
 ahorra. Los grupos se procesan en paralelo (`--jobs`).
 
-**Limitaciones.** Los fundidos lentos y los encadenados largos cambian poco de
-un frame a otro y pueden quedar bajo el umbral. Con ese tipo de material, baja
-`--threshold`. Los paneos muy rápidos pueden parecer cortes. Si pasa, sube
-`--min-scene-len` o el umbral.
+**Limitaciones.** Los encadenados muy largos (de más de 2–3 s) o entre planos
+con paleta y brillo casi idénticos pueden requerir subir
+`--transition-sensitivity` (hasta `1.0`). Los paneos muy rápidos pueden parecer
+cortes; si pasa, sube `--min-scene-len`, sube `--threshold` o baja
+`--transition-sensitivity`.
 
 ### Librería
 
