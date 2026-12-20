@@ -13,7 +13,8 @@
 //!
 //! The hybrid `scene_score` is a weighted sum of both. A [`CutDetector`] applies
 //! the threshold and the minimum scene length (temporal cooldown), and a
-//! [`ShotDetector`] adds flash suppression on top of it.
+//! [`ShotDetector`] layers flash suppression and optional gradual-transition
+//! (fade / dissolve) detection on top of it.
 
 /// Hue bins (only used for pixels with meaningful saturation).
 pub const HUE_BINS: usize = 16;
@@ -29,6 +30,26 @@ pub const BLOCK_SIZE: usize = 8;
 /// Per-block mean absolute difference (as a fraction of 255) at which a block
 /// counts as fully changed.
 pub const BLOCK_SATURATION: f32 = 0.20;
+
+/// Minimum spacing (in seconds) between lookback checkpoints stored for gradual
+/// transition detection.
+const CHECKPOINT_INTERVAL: f64 = 0.08;
+/// Minimum consecutive-frame score counted as active progression toward a gradual
+/// transition. Filters out bit-exact or near-identical stationary frames.
+const MIN_STEP_ACTIVITY: f32 = 0.004;
+/// Minimum number of sub-threshold active steps required before a window change
+/// can be treated as a gradual transition rather than a single jump.
+const MIN_TRANSITION_STEPS: u64 = 3;
+/// Maximum consecutive-frame score considered visually settled after a dissolve.
+const SETTLE_STEP_MAX: f32 = 0.015;
+/// Consecutive settled frames needed to finalize a gradual transition once its
+/// distance from the pre-transition anchor stops climbing.
+const SETTLE_FRAMES: u8 = 2;
+/// Time (in seconds) without further departure from the pre-transition anchor
+/// after which a gradual transition is finalized even if the new shot has motion.
+const SETTLE_PLATEAU_SECS: f64 = 0.25;
+/// Hard cap (in seconds) on how long a triggered gradual transition may wait to settle.
+const MAX_SETTLE_SECS: f64 = 1.5;
 
 /// Per-frame data needed to compare it with its neighbours.
 #[derive(Debug, Clone)]
@@ -147,6 +168,62 @@ pub fn block_sad_score(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
     }
 
     total / (blocks_x * blocks_y) as f32
+}
+
+/// Coarse regional luma difference over macro-blocks sized proportionally to the
+/// frame (`~1/4` of the shorter side, at least `2 * BLOCK_SIZE`).
+///
+/// Unlike [`block_sad_score`], which compares individual pixels inside 8x8 blocks
+/// to catch 1-frame hard cuts, comparing macro-block mean brightness ignores
+/// high-frequency texture shifts from camera shake or gentle pans across a
+/// multi-second window while reacting strongly to fades, dissolves, and layout changes.
+pub fn macro_block_score(a: &[u8], b: &[u8], width: usize, height: usize) -> f32 {
+    assert_eq!(a.len(), width * height);
+    assert_eq!(b.len(), width * height);
+    if width == 0 || height == 0 {
+        return 0.0;
+    }
+
+    let side = (width.min(height) / 4).max(BLOCK_SIZE * 2);
+    let blocks_x = width.div_ceil(side);
+    let blocks_y = height.div_ceil(side);
+    let mut total = 0.0f32;
+
+    for by in 0..blocks_y {
+        let y0 = by * side;
+        let y1 = (y0 + side).min(height);
+        let rows_a = &a[y0 * width..y1 * width];
+        let rows_b = &b[y0 * width..y1 * width];
+        for bx in 0..blocks_x {
+            let x0 = bx * side;
+            let x1 = (x0 + side).min(width);
+            let mut sum_a = 0u32;
+            let mut sum_b = 0u32;
+            for (ra, rb) in rows_a.chunks_exact(width).zip(rows_b.chunks_exact(width)) {
+                sum_a += ra[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
+                sum_b += rb[x0..x1].iter().map(|&v| v as u32).sum::<u32>();
+            }
+            let area = ((y1 - y0) * (x1 - x0)) as f32;
+            let diff = sum_a.abs_diff(sum_b) as f32 / (area * 255.0);
+            total += (diff / BLOCK_SATURATION).min(1.0);
+        }
+    }
+
+    total / (blocks_x * blocks_y) as f32
+}
+
+/// Windowed hybrid score between a lookback anchor and the current frame, in `[0, 1]`.
+/// Uses [`macro_block_score`] for the spatial term so gradual camera drift over the
+/// window does not saturate fine 8x8 blocks.
+pub fn transition_score(prev: &FrameFeatures, cur: &FrameFeatures, hist_weight: f32) -> ScoreParts {
+    let w = hist_weight.clamp(0.0, 1.0);
+    let hist = histogram_distance(&prev.hist, &cur.hist);
+    let spatial = macro_block_score(&prev.luma, &cur.luma, cur.width, cur.height);
+    ScoreParts {
+        hist,
+        spatial,
+        combined: (w * hist + (1.0 - w) * spatial).clamp(0.0, 1.0),
+    }
 }
 
 /// Sum of absolute differences between two rows of a block.
@@ -284,9 +361,11 @@ impl CutDetector {
     /// Feeds the score between the previous frame and the frame at `pts`.
     /// Returns `true` when that frame starts a new scene.
     pub fn update(&mut self, pts: f64, score: f32) -> bool {
-        if score < self.cfg.threshold {
-            return false;
-        }
+        score >= self.cfg.threshold && self.accept_at(pts)
+    }
+
+    /// Accepts a validated cut at `pts` if it respects `min_scene_len`.
+    pub fn accept_at(&mut self, pts: f64) -> bool {
         if let Some(last) = self.last_cut_pts {
             if pts - last + 1e-6 < self.cfg.min_scene_len {
                 return false;
@@ -310,12 +389,259 @@ struct PendingCut {
     cut: Cut,
     /// Last frame of the previous shot.
     reference: FrameFeatures,
+    /// Score against `reference` below which the cut is discarded as a flash.
+    revert_threshold: f32,
     /// Cooldown reference before this cut was accepted.
     previous_last_cut: Option<f64>,
 }
 
-/// Full detection state machine: threshold and cooldown ([`CutDetector`]) plus
-/// flash suppression.
+#[derive(Debug, Clone)]
+struct Checkpoint {
+    pts: f64,
+    features: FrameFeatures,
+    active_before: u64,
+}
+
+#[derive(Debug, Clone)]
+struct SettlingTransition {
+    /// Pre-transition reference frame from the outgoing shot.
+    anchor: FrameFeatures,
+    /// Timestamp when the window score first reached `transition_threshold`.
+    triggered_pts: f64,
+    /// Latest frame where the transition was still moving away from `anchor`.
+    candidate_frame: u64,
+    candidate_pts: f64,
+    candidate_score: ScoreParts,
+    /// Peak `transition_score` from `anchor` observed so far.
+    peak_from_anchor: f32,
+    /// Timestamp when `peak_from_anchor` was last advanced.
+    plateau_since_pts: f64,
+    /// Consecutive low-delta frames after the transition plateaued.
+    stable_frames: u8,
+}
+
+/// Tracks multi-frame fades, dissolves, and wipes across a sliding temporal window.
+#[derive(Debug, Clone)]
+struct TransitionTracker {
+    /// Windowed hybrid score (`0.0..=1.0`) needed to trigger a gradual transition.
+    threshold: f32,
+    /// Maximum lookback duration in seconds.
+    window_len: f64,
+    /// Sampled lookback frames from the current scene, oldest first.
+    history: std::collections::VecDeque<Checkpoint>,
+    /// Recycled `FrameFeatures` buffers to avoid per-checkpoint allocations.
+    spare: Vec<FrameFeatures>,
+    /// Cumulative count of sub-threshold active steps in the current scene.
+    active_count: u64,
+    /// Active transition waiting to finish settling onto the incoming shot.
+    settling: Option<SettlingTransition>,
+}
+
+impl TransitionTracker {
+    fn from_sensitivity(sensitivity: f32) -> Option<Self> {
+        let s = sensitivity.clamp(0.0, 1.0);
+        if s <= 0.0 {
+            return None;
+        }
+        // Higher sensitivity lowers the required window score (0.85 -> 0.25) and
+        // widens the lookback horizon (0.75s -> 2.25s) for slower dissolves.
+        let threshold = 0.85 - 0.60 * s;
+        let window_len = 0.75 + 1.50 * s as f64;
+        Some(Self {
+            threshold,
+            window_len,
+            history: std::collections::VecDeque::with_capacity(32),
+            spare: Vec::new(),
+            active_count: 0,
+            settling: None,
+        })
+    }
+
+    fn revert_threshold(&self) -> f32 {
+        self.threshold * 0.65
+    }
+
+    fn clone_into_spare(&mut self, src: &FrameFeatures) -> FrameFeatures {
+        if let Some(mut buf) = self.spare.pop() {
+            buf.width = src.width;
+            buf.height = src.height;
+            buf.hist = src.hist;
+            buf.luma.clear();
+            buf.luma.extend_from_slice(&src.luma);
+            buf
+        } else {
+            src.clone()
+        }
+    }
+
+    fn reset(&mut self) {
+        while let Some(cp) = self.history.pop_front() {
+            self.spare.push(cp.features);
+        }
+        if let Some(s) = self.settling.take() {
+            self.spare.push(s.anchor);
+        }
+        self.active_count = 0;
+    }
+
+    fn reset_to(&mut self, pts: f64, features: &FrameFeatures) {
+        self.reset();
+        self.record_checkpoint(pts, features);
+    }
+
+    fn evict_expired(&mut self, pts: f64) {
+        while self
+            .history
+            .front()
+            .is_some_and(|cp| pts - cp.pts > self.window_len + 1e-6)
+        {
+            if let Some(cp) = self.history.pop_front() {
+                self.spare.push(cp.features);
+            }
+        }
+    }
+
+    fn record_checkpoint(&mut self, pts: f64, features: &FrameFeatures) {
+        let should_push = self
+            .history
+            .back()
+            .is_none_or(|last| pts - last.pts + 1e-6 >= CHECKPOINT_INTERVAL);
+        if should_push {
+            let copied = self.clone_into_spare(features);
+            self.history.push_back(Checkpoint {
+                pts,
+                features: copied,
+                active_before: self.active_count,
+            });
+        }
+    }
+
+    /// Evaluates `cur` for an ongoing or newly triggered gradual transition.
+    /// Returns `(Cut, anchor)` once the incoming shot has settled.
+    fn update(
+        &mut self,
+        frame: u64,
+        pts: f64,
+        cur: &FrameFeatures,
+        step_score: ScoreParts,
+        hard_threshold: f32,
+        hist_weight: f32,
+    ) -> Option<(Cut, FrameFeatures)> {
+        self.evict_expired(pts);
+
+        let is_sub_threshold_step =
+            step_score.combined >= MIN_STEP_ACTIVITY && step_score.combined < hard_threshold;
+        if is_sub_threshold_step {
+            self.active_count += 1;
+        }
+
+        if let Some(mut settling) = self.settling.take() {
+            let from_anchor = transition_score(&settling.anchor, cur, hist_weight);
+            if from_anchor.combined < self.revert_threshold() {
+                // Returned toward the outgoing shot (brief occlusion or slow flash).
+                self.spare.push(settling.anchor);
+                self.record_checkpoint(pts, cur);
+                return None;
+            }
+
+            if from_anchor.combined > settling.peak_from_anchor + 0.002 {
+                settling.peak_from_anchor = from_anchor.combined;
+                settling.plateau_since_pts = pts;
+                settling.candidate_frame = frame;
+                settling.candidate_pts = pts;
+                settling.candidate_score = scene_score(&settling.anchor, cur, hist_weight);
+                settling.stable_frames = 0;
+                self.settling = Some(settling);
+                return None;
+            }
+
+            let at_peak = from_anchor.combined + 0.005 >= settling.peak_from_anchor;
+            if at_peak && step_score.combined >= SETTLE_STEP_MAX {
+                settling.candidate_frame = frame;
+                settling.candidate_pts = pts;
+                settling.candidate_score = scene_score(&settling.anchor, cur, hist_weight);
+            }
+
+            let holding_near_peak = from_anchor.combined + 0.06 >= settling.peak_from_anchor;
+            if step_score.combined < SETTLE_STEP_MAX && holding_near_peak {
+                settling.stable_frames = settling.stable_frames.saturating_add(1);
+            } else {
+                settling.stable_frames = 0;
+            }
+
+            let settled = settling.stable_frames >= SETTLE_FRAMES
+                || (holding_near_peak
+                    && pts - settling.plateau_since_pts + 1e-6 >= SETTLE_PLATEAU_SECS)
+                || pts - settling.triggered_pts + 1e-6 >= MAX_SETTLE_SECS;
+            if settled {
+                let cut = Cut {
+                    frame: settling.candidate_frame,
+                    pts: settling.candidate_pts,
+                    score: settling.candidate_score,
+                };
+                return Some((cut, settling.anchor));
+            }
+
+            self.settling = Some(settling);
+            return None;
+        }
+
+        if is_sub_threshold_step && !self.history.is_empty() {
+            // Check the oldest anchor in the window (fullest transition span) and
+            // the midpoint anchor (in case earlier motion preceded a shorter dissolve).
+            let mid = self.history.len() / 2;
+            let candidates = if mid == 0 {
+                [Some(0), None]
+            } else {
+                [Some(0), Some(mid)]
+            };
+
+            let mut best: Option<(usize, ScoreParts)> = None;
+            for idx in candidates.into_iter().flatten() {
+                let cp = &self.history[idx];
+                if self.active_count - cp.active_before < MIN_TRANSITION_STEPS {
+                    continue;
+                }
+                let s = transition_score(&cp.features, cur, hist_weight);
+                if s.combined >= self.threshold
+                    && best.is_none_or(|(_, prev_best)| s.combined > prev_best.combined)
+                {
+                    best = Some((idx, s));
+                }
+            }
+
+            if let Some((idx, win_score)) = best {
+                let anchor_src = self.history[idx].features.clone();
+                let candidate_score = scene_score(&anchor_src, cur, hist_weight);
+                self.settling = Some(SettlingTransition {
+                    anchor: anchor_src,
+                    triggered_pts: pts,
+                    candidate_frame: frame,
+                    candidate_pts: pts,
+                    candidate_score,
+                    peak_from_anchor: win_score.combined,
+                    plateau_since_pts: pts,
+                    stable_frames: 0,
+                });
+                return None;
+            }
+        }
+
+        self.record_checkpoint(pts, cur);
+        None
+    }
+
+    fn finish(&mut self) -> Option<Cut> {
+        self.settling.take().map(|s| Cut {
+            frame: s.candidate_frame,
+            pts: s.candidate_pts,
+            score: s.candidate_score,
+        })
+    }
+}
+
+/// Full detection state machine: threshold and cooldown ([`CutDetector`]),
+/// flash suppression, and optional gradual-transition (fade / dissolve) detection.
 ///
 /// A cut is held as pending for `flash_len` seconds. If any frame inside that
 /// window looks like the last frame before the cut again (score below the
@@ -329,6 +655,7 @@ pub struct ShotDetector {
     hist_weight: f32,
     flash_len: f64,
     pending: Option<PendingCut>,
+    transitions: Option<TransitionTracker>,
 }
 
 impl ShotDetector {
@@ -339,7 +666,16 @@ impl ShotDetector {
             hist_weight,
             flash_len: flash_len.max(0.0),
             pending: None,
+            transitions: None,
         }
+    }
+
+    /// Enables gradual-transition (fade / dissolve) detection with sensitivity
+    /// in `0.0..=1.0` (`0.0` disables it; higher values detect subtler or slower
+    /// transitions).
+    pub fn with_transition_sensitivity(mut self, sensitivity: f32) -> Self {
+        self.transitions = TransitionTracker::from_sensitivity(sensitivity);
+        self
     }
 
     /// Registers the first frame of the video.
@@ -358,36 +694,118 @@ impl ShotDetector {
         cur: &FrameFeatures,
         score: ScoreParts,
     ) -> Option<Cut> {
+        // Seed the lookback buffer with frame 0 on the first transition pair.
+        if let Some(tracker) = &mut self.transitions {
+            if tracker.history.is_empty() && tracker.settling.is_none() && frame == 1 {
+                if let Some(start_pts) = self.cooldown.last_cut() {
+                    tracker.record_checkpoint(start_pts, prev);
+                }
+            }
+        }
+
         let mut confirmed = None;
 
         if let Some(pending) = &self.pending {
             if pts - pending.cut.pts > self.flash_len + 1e-6 {
-                confirmed = self.pending.take().map(|p| p.cut);
+                let p = self.pending.take().expect("pending cut exists");
+                confirmed = Some(p.cut);
             } else if scene_score(&pending.reference, cur, self.hist_weight).combined
-                < self.threshold
+                < pending.revert_threshold
             {
                 // Back to the previous shot: it was a flash.
                 let pending = self.pending.take().expect("pending cut exists");
                 self.cooldown.restore(pending.previous_last_cut);
+                if let Some(tracker) = &mut self.transitions {
+                    // Purge any flash frames and re-anchor lookback on the restored shot.
+                    tracker.reset_to(pts, cur);
+                }
                 return None;
             }
         }
 
-        let previous_last_cut = self.cooldown.last_cut();
-        if self.cooldown.update(pts, score.combined) {
-            let cut = Cut { frame, pts, score };
-            if self.flash_len <= 0.0 {
-                return Some(cut);
+        let is_hard_step = score.combined >= self.threshold;
+        if is_hard_step {
+            let previous_last_cut = self.cooldown.last_cut();
+            // If a gradual transition was settling earlier than this hard cut,
+            // confirm it first when separated by `min_scene_len`; otherwise let the
+            // hard cut supersede it.
+            if let Some(tracker) = &mut self.transitions {
+                if let Some(grad_cut) = tracker.finish() {
+                    if pts - grad_cut.pts + 1e-6 >= self.cooldown.cfg.min_scene_len
+                        && self.cooldown.accept_at(grad_cut.pts)
+                    {
+                        if let Some(p) = self.pending.take() {
+                            confirmed = Some(p.cut);
+                        }
+                        if confirmed.is_none() {
+                            confirmed = Some(grad_cut);
+                        }
+                    }
+                }
             }
-            // A pending cut that is followed by yet another shot is real.
-            if let Some(p) = self.pending.take() {
-                confirmed = Some(p.cut);
+
+            let previous_after_grad = self.cooldown.last_cut();
+            if self.cooldown.update(pts, score.combined) {
+                if let Some(tracker) = &mut self.transitions {
+                    tracker.reset_to(pts, cur);
+                }
+                let cut = Cut { frame, pts, score };
+                if self.flash_len <= 0.0 && confirmed.is_none() {
+                    return Some(cut);
+                }
+                if let Some(p) = self.pending.take() {
+                    confirmed = Some(p.cut);
+                }
+                self.pending = Some(PendingCut {
+                    cut,
+                    reference: prev.clone(),
+                    revert_threshold: self.threshold,
+                    previous_last_cut: if confirmed.is_some() {
+                        previous_after_grad
+                    } else {
+                        previous_last_cut
+                    },
+                });
+            } else if self.pending.is_none() {
+                // Hard cut suppressed by `min_scene_len`: reset lookback to the new
+                // shot so it does not re-trigger later as a fake gradual transition.
+                if let Some(tracker) = &mut self.transitions {
+                    tracker.reset_to(pts, cur);
+                }
             }
-            self.pending = Some(PendingCut {
-                cut,
-                reference: prev.clone(),
-                previous_last_cut,
-            });
+
+            return confirmed;
+        }
+
+        // Only track gradual transitions while no cut is awaiting flash confirmation.
+        if self.pending.is_none() {
+            if let Some(tracker) = &mut self.transitions {
+                if let Some((cut, anchor)) = tracker.update(
+                    frame,
+                    pts,
+                    cur,
+                    score,
+                    self.threshold,
+                    self.hist_weight,
+                ) {
+                    let previous_last_cut = self.cooldown.last_cut();
+                    let revert_threshold = tracker.revert_threshold().min(self.threshold);
+                    tracker.reset_to(pts, cur);
+                    if self.cooldown.accept_at(cut.pts) {
+                        if confirmed.is_none()
+                            && (self.flash_len <= 0.0 || pts - cut.pts > self.flash_len + 1e-6)
+                        {
+                            return Some(cut);
+                        }
+                        self.pending = Some(PendingCut {
+                            cut,
+                            reference: anchor,
+                            revert_threshold,
+                            previous_last_cut,
+                        });
+                    }
+                }
+            }
         }
 
         confirmed
@@ -395,7 +813,21 @@ impl ShotDetector {
 
     /// Confirms a cut still pending at the end of the stream.
     pub fn finish(&mut self) -> Option<Cut> {
-        self.pending.take().map(|p| p.cut)
+        if let Some(p) = self.pending.take() {
+            if let Some(tracker) = &mut self.transitions {
+                tracker.reset();
+            }
+            return Some(p.cut);
+        }
+        if let Some(tracker) = &mut self.transitions {
+            if let Some(cut) = tracker.finish() {
+                tracker.reset();
+                if self.cooldown.accept_at(cut.pts) {
+                    return Some(cut);
+                }
+            }
+        }
+        None
     }
 }
 
@@ -669,5 +1101,204 @@ mod tests {
         frames.extend(vec![solid(200, 30, 30); 30]);
         frames.extend(vec![solid(30, 200, 30); 30]);
         assert_eq!(run_shots(&frames, 25.0, 0.2), vec![30, 60]);
+    }
+
+    fn blend(a: &[u8], b: &[u8], alpha: f32) -> Vec<u8> {
+        let t = alpha.clamp(0.0, 1.0);
+        a.iter()
+            .zip(b)
+            .map(|(&x, &y)| (x as f32 * (1.0 - t) + y as f32 * t).round() as u8)
+            .collect()
+    }
+
+    fn shifted_checkerboard_rgb(cell: usize, shift_x: usize) -> Vec<u8> {
+        let mut v = Vec::with_capacity(W * H * 3);
+        for y in 0..H {
+            for x in 0..W {
+                let c = if ((x + shift_x) / cell + y / cell) % 2 == 0 {
+                    30
+                } else {
+                    225
+                };
+                v.extend_from_slice(&[c, c, c]);
+            }
+        }
+        v
+    }
+
+    fn run_shots_with_transitions(
+        frames: &[Vec<u8>],
+        fps: f64,
+        flash_len: f64,
+        sensitivity: f32,
+    ) -> Vec<Cut> {
+        let feats: Vec<FrameFeatures> = frames
+            .iter()
+            .map(|f| FrameFeatures::from_rgb(f, W, H))
+            .collect();
+        let mut det = ShotDetector::new(
+            DetectorConfig {
+                threshold: 0.32,
+                min_scene_len: 0.5,
+            },
+            0.5,
+            flash_len,
+        )
+        .with_transition_sensitivity(sensitivity);
+        let mut cuts = Vec::new();
+        det.start(0.0);
+        for i in 1..feats.len() {
+            let s = scene_score(&feats[i - 1], &feats[i], 0.5);
+            if let Some(c) = det.push(i as u64, i as f64 / fps, &feats[i - 1], &feats[i], s) {
+                cuts.push(c);
+            }
+        }
+        cuts.extend(det.finish());
+        cuts
+    }
+
+    #[test]
+    fn cross_dissolve_is_detected_and_lands_on_clean_shot() {
+        let shot_a = gradient(0);
+        let shot_b = solid(30, 190, 60);
+        let mut frames = vec![shot_a.clone(); 30];
+        let dissolve_len = 25;
+        for step in 1..=dissolve_len {
+            frames.push(blend(&shot_a, &shot_b, step as f32 / dissolve_len as f32));
+        }
+        frames.extend(vec![shot_b; 25]);
+
+        // Every consecutive-frame score stays under 0.32, so sensitivity 0 misses it.
+        assert!(run_shots_with_transitions(&frames, 25.0, 0.2, 0.0).is_empty());
+
+        let cuts = run_shots_with_transitions(&frames, 25.0, 0.2, 0.5);
+        assert_eq!(cuts.len(), 1, "cuts: {cuts:?}");
+        // Frame 54 is where alpha reaches 1.0 (first clean frame of shot B).
+        assert!(
+            (53..=55).contains(&cuts[0].frame),
+            "expected clean post-dissolve frame near 54, got {}",
+            cuts[0].frame
+        );
+        assert!(cuts[0].score.combined > 0.7, "score: {:?}", cuts[0].score);
+    }
+
+    #[test]
+    fn fade_out_and_fade_in_are_detected() {
+        let shot_a = gradient(0);
+        // Dark low-luma frame with natural pixel spread so individual fade steps stay
+        // below the single-frame hard-cut threshold.
+        let black = blend(&gradient(12), &solid(0, 0, 0), 0.88);
+        let mut shot_b = Vec::with_capacity(W * H * 3);
+        for y in 0..H {
+            for x in 0..W {
+                shot_b.extend_from_slice(&[
+                    (40 + y * 200 / H) as u8,
+                    (180 - x * 120 / W) as u8,
+                    35 + (x % 25) as u8,
+                ]);
+            }
+        }
+
+        let mut frames = vec![shot_a.clone(); 25];
+        for step in 1..=24 {
+            frames.push(blend(&shot_a, &black, step as f32 / 24.0));
+        }
+        frames.extend(vec![black.clone(); 20]);
+        for step in 1..=24 {
+            frames.push(blend(&black, &shot_b, step as f32 / 24.0));
+        }
+        frames.extend(vec![shot_b; 25]);
+
+        assert!(run_shots_with_transitions(&frames, 25.0, 0.2, 0.0).is_empty());
+
+        let cuts = run_shots_with_transitions(&frames, 25.0, 0.2, 0.5);
+        let cut_frames: Vec<u64> = cuts.iter().map(|c| c.frame).collect();
+        assert_eq!(cut_frames.len(), 2, "cuts: {cut_frames:?}");
+        assert!((47..=50).contains(&cut_frames[0]), "fade-out cut: {cut_frames:?}");
+        assert!((91..=94).contains(&cut_frames[1]), "fade-in cut: {cut_frames:?}");
+    }
+
+    #[test]
+    fn higher_sensitivity_catches_subtler_dissolves() {
+        let shot_a = gradient(0);
+        // Partial blend produces a moderate palette/luma shift (~0.45 total distance)
+        // that is below low sensitivity (0.73) but above high sensitivity (0.31).
+        let shot_b = blend(&shot_a, &solid(60, 160, 90), 0.5);
+        let mut frames = vec![shot_a.clone(); 25];
+        for step in 1..=20 {
+            frames.push(blend(&shot_a, &shot_b, step as f32 / 20.0));
+        }
+        frames.extend(vec![shot_b; 25]);
+
+        assert!(
+            run_shots_with_transitions(&frames, 25.0, 0.2, 0.2).is_empty(),
+            "low sensitivity should ignore subtle dissolve"
+        );
+        assert_eq!(
+            run_shots_with_transitions(&frames, 25.0, 0.2, 0.9).len(),
+            1,
+            "high sensitivity should catch subtle dissolve"
+        );
+    }
+
+    #[test]
+    fn steady_texture_drift_does_not_false_trigger() {
+        // Panning an 8x8 checkerboard by 1 px/frame saturates pixel-wise 8x8 block SAD
+        // after 8 frames, while macro-block mean brightness and histogram stay stable.
+        let frames: Vec<Vec<u8>> = (0..40).map(|i| shifted_checkerboard_rgb(8, i)).collect();
+        let f0 = FrameFeatures::from_rgb(&frames[0], W, H);
+        let f8 = FrameFeatures::from_rgb(&frames[8], W, H);
+        assert!(block_sad_score(&f0.luma, &f8.luma, W, H) > 0.9);
+        assert!(macro_block_score(&f0.luma, &f8.luma, W, H) < 0.2);
+
+        assert!(run_shots_with_transitions(&frames, 25.0, 0.2, 0.5).is_empty());
+    }
+
+    #[test]
+    fn brief_gradual_occlusion_returning_to_shot_is_discarded() {
+        let shot_a = gradient(0);
+        let dark = solid(10, 15, 25);
+        let mut frames = vec![shot_a.clone(); 30];
+        // 12-frame gradual darkening (up to 85% occluded, crossing transition_threshold > 0.55
+        // while keeping every step < 0.32) followed by 12-frame return (0.96s > flash_len).
+        for step in 1..=12 {
+            frames.push(blend(&shot_a, &dark, (step as f32 / 12.0) * 0.85));
+        }
+        for step in (0..12).rev() {
+            frames.push(blend(&shot_a, &dark, (step as f32 / 12.0) * 0.85));
+        }
+        frames.extend(vec![shot_a; 30]);
+
+        let peak = FrameFeatures::from_rgb(&frames[42], W, H);
+        let base = FrameFeatures::from_rgb(&frames[0], W, H);
+        assert!(transition_score(&base, &peak, 0.5).combined > 0.55);
+        assert!(run_shots_with_transitions(&frames, 25.0, 0.2, 0.5).is_empty());
+    }
+
+    #[test]
+    fn flash_is_still_discarded_with_transitions_enabled() {
+        let mut frames = vec![gradient(0); 50];
+        frames.extend(vec![solid(255, 255, 255); 2]);
+        frames.extend(vec![gradient(0); 48]);
+        frames.extend(vec![solid(20, 40, 160); 30]);
+
+        for sens in [0.5, 1.0] {
+            let cuts: Vec<u64> = run_shots_with_transitions(&frames, 25.0, 0.2, sens)
+                .into_iter()
+                .map(|c| c.frame)
+                .collect();
+            assert_eq!(cuts, vec![100], "sensitivity {sens}");
+        }
+    }
+
+    #[test]
+    fn hard_cut_inside_cooldown_does_not_refire_as_gradual_transition() {
+        // Hard cut at frame 5 (0.20s < min_scene_len 0.50s) is suppressed by cooldown;
+        // minor motion later in shot B must not resurrect it via lookback to shot A.
+        let mut frames = vec![gradient(0); 5];
+        for i in 0..40 {
+            frames.push(solid(200, 30 + (i % 6) as u8, 30));
+        }
+        assert!(run_shots_with_transitions(&frames, 25.0, 0.2, 0.8).is_empty());
     }
 }
