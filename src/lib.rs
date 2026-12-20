@@ -59,6 +59,9 @@ pub struct DetectionOptions {
     pub tools: FfmpegTools,
     /// Hybrid score (`0.0..=1.0`) a frame must reach to start a new scene.
     pub threshold: f32,
+    /// Sensitivity (`0.0..=1.0`) for gradual transitions such as fades and dissolves
+    /// (`0.0` disables gradual-transition detection; higher values detect subtler or slower transitions).
+    pub transition_sensitivity: f32,
     /// Minimum scene duration in seconds.
     pub min_scene_len: f64,
     /// Maximum flash duration in seconds (`0.0` disables flash suppression).
@@ -80,6 +83,7 @@ impl Default for DetectionOptions {
                 hwaccel: false,
             },
             threshold: 0.32,
+            transition_sensitivity: 0.5,
             min_scene_len: 0.5,
             flash_len: 0.2,
             hist_weight: 0.5,
@@ -206,7 +210,8 @@ fn analyze(
         },
         opts.hist_weight,
         opts.flash_len,
-    );
+    )
+    .with_transition_sensitivity(opts.transition_sensitivity);
     let mut pts_table: Vec<f64> =
         Vec::with_capacity(info.estimated_frames().unwrap_or(0) as usize + 16);
     let evaluate_sharpness = opts.sharpest_window > 1;

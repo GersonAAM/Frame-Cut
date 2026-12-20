@@ -386,6 +386,7 @@ fn round4(v: f32) -> f32 {
 #[derive(Debug, Serialize)]
 pub struct ReportSettings {
     pub threshold: f32,
+    pub transition_sensitivity: f32,
     pub min_scene_len: f64,
     pub flash_len: f64,
     pub hist_weight: f32,

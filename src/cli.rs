@@ -19,6 +19,18 @@ pub struct Cli {
     #[arg(short, long, value_name = "FLOAT", default_value_t = 0.32, value_parser = parse_unit)]
     pub threshold: f32,
 
+    /// Gradual transition sensitivity (0.0-1.0) for fades and dissolves.
+    /// Higher values detect subtler or slower transitions (0 disables).
+    #[arg(
+        short = 's',
+        long,
+        alias = "sensitivity",
+        value_name = "FLOAT",
+        default_value_t = 0.5,
+        value_parser = parse_unit
+    )]
+    pub transition_sensitivity: f32,
+
     /// Minimum scene duration in seconds; cuts closer than this to the previous one are ignored.
     #[arg(long, value_name = "SECONDS", default_value_t = 0.5, value_parser = parse_non_negative)]
     pub min_scene_len: f64,
@@ -158,11 +170,32 @@ mod tests {
     fn defaults() {
         let cli = Cli::try_parse_from(["framecut", "-i", "in.mp4"]).unwrap();
         assert_eq!(cli.threshold, 0.32);
+        assert_eq!(cli.transition_sensitivity, 0.5);
         assert_eq!(cli.min_scene_len, 0.5);
         assert_eq!(cli.format, OutputFormat::Jpg);
         assert_eq!(cli.quality, 90);
         assert_eq!(cli.sharpest_window, 3);
         assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
+    }
+
+    #[test]
+    fn transition_sensitivity_flags_parse() {
+        let short = Cli::try_parse_from(["framecut", "-i", "in.mp4", "-s", "0.8"]).unwrap();
+        assert_eq!(short.transition_sensitivity, 0.8);
+
+        let long = Cli::try_parse_from([
+            "framecut",
+            "-i",
+            "in.mp4",
+            "--transition-sensitivity",
+            "0",
+        ])
+        .unwrap();
+        assert_eq!(long.transition_sensitivity, 0.0);
+
+        let alias =
+            Cli::try_parse_from(["framecut", "-i", "in.mp4", "--sensitivity", "0.65"]).unwrap();
+        assert_eq!(alias.transition_sensitivity, 0.65);
     }
 
     #[test]
@@ -175,6 +208,8 @@ mod tests {
     #[test]
     fn rejects_out_of_range_values() {
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "-t", "1.5"]).is_err());
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "-s", "1.2"]).is_err());
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "-s", "-0.1"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "-q", "0"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "--sharpest-window", "0"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "--min-scene-len", "-1"]).is_err());

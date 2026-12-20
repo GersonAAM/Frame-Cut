@@ -72,13 +72,14 @@ fn run(cli: Cli) -> Result<()> {
             },
         );
         eprintln!(
-            "analysis {aw}x{ah} | export {} | threshold {:.2} | min scene {:.2}s | flash {:.2}s",
+            "analysis {aw}x{ah} | export {} | threshold {:.2} | transitions {:.2} | min scene {:.2}s | flash {:.2}s",
             if cli.json_only {
                 "json-only".to_string()
             } else {
                 format!("{ew}x{eh} {}", format.extension())
             },
             cli.threshold,
+            cli.transition_sensitivity,
             cli.min_scene_len,
             cli.flash_len
         );
@@ -92,6 +93,7 @@ fn run(cli: Cli) -> Result<()> {
     let opts = DetectionOptions {
         tools: tools.clone(),
         threshold: cli.threshold,
+        transition_sensitivity: cli.transition_sensitivity,
         min_scene_len: cli.min_scene_len,
         flash_len: cli.flash_len,
         hist_weight: cli.hist_weight,
@@ -154,6 +156,7 @@ fn run(cli: Cli) -> Result<()> {
     let report_path = if want_json {
         let report_settings = ReportSettings {
             threshold: cli.threshold,
+            transition_sensitivity: cli.transition_sensitivity,
             min_scene_len: cli.min_scene_len,
             flash_len: cli.flash_len,
             hist_weight: cli.hist_weight,
