@@ -18,8 +18,10 @@ report of every cut.
   dissolves, waiting for the incoming shot to settle before picking a keyframe.
 - Temporal cooldown (`--min-scene-len`) and flash suppression (`--flash-len`)
   against strobes, lightning and camera flashes.
-- Sharpest-frame selection: the first *K* frames of each scene are compared by
-  variance of the Laplacian and the crispest one is exported.
+- Sharpest-frame selection: the first *K* frames of each scene (or around
+  `--keyframe-pos`) are compared by variance of the Laplacian, automatically
+  stepping past leading black or featureless frames, with `--skip-blank` to drop
+  all-black holds altogether.
 - Two-pass pipeline: detection on a tiny stream (320 px wide by default), then
   full-resolution extraction of just the frames that are exported.
 - Exact timestamps for variable frame-rate video, read from FFmpeg's
@@ -111,6 +113,8 @@ framecut -i movie.mp4 --start 00:10:00 --end 00:15:30 --json
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` or `webp`. |
 | `-q, --quality <1-100>` | `90` | Quality for jpg/webp. WebP at 100 is lossless. |
 | `--sharpest-window <N>` | `3` | Frames after each cut compared by sharpness. `1` disables it. |
+| `--keyframe-pos <FLOAT>` | `0.0` | Relative position inside each scene (`0.0-1.0`) where keyframe selection starts. |
+| `--skip-blank` | off | Discard scenes that are entirely black or featureless (e.g. fade-to-black holds). |
 | `--json` | off | Write `scenes.json` to the output directory. |
 | `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg in the detection pass. |
 | `--analysis-width <PX>` | `320` | Width of the detection stream. |
@@ -200,10 +204,13 @@ Then, in frame order:
    again, the cut was a flash and is dropped. The cooldown alone cannot catch a
    flash that happens long after the previous cut.
 
-8. **Sharpest frame.** The luma plane of each frame is filtered with the 3×3
-   Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. Among the first
-   `--sharpest-window` frames of each scene, the one with the highest variance
-   is exported. The window never extends past the end of the scene.
+8. **Sharpest non-blank frame.** The luma plane of each frame is filtered with
+   the 3×3 Laplacian kernel `[0 1 0; 1 −4 1; 0 1 0]`. Starting at the scene
+   cut (or at `--keyframe-pos` inside the scene), up to `--sharpest-window`
+   frames are evaluated and the sharpest non-blank frame is exported. If that
+   initial window is black or completely flat, `framecut` scans up to 3 seconds
+   ahead inside the scene for visible content; `--skip-blank` drops scenes that
+   remain entirely blank.
 
 Timestamps come from ffmpeg's `showinfo` filter, which a separate thread reads
 from ffmpeg's stderr, so variable frame-rate sources are timed correctly.
@@ -267,8 +274,10 @@ Released under the MIT License. See [LICENSE](LICENSE).
   estabilice antes de elegir el fotograma clave.
 - Enfriamiento temporal (`--min-scene-len`) y supresión de flashes
   (`--flash-len`) contra estroboscopios, relámpagos y flashes de cámara.
-- Selección del fotograma más nítido: compara los primeros *K* frames de cada
-  escena mediante la varianza del Laplaciano y exporta el más definido.
+- Selección inteligente del fotograma clave: compara los primeros *K* frames de
+  cada escena (o alrededor de `--keyframe-pos`) mediante la varianza del
+  Laplaciano, saltando automáticamente fotogramas iniciales en negro o vacíos,
+  y permitiendo descartar escenas completamente en negro con `--skip-blank`.
 - Pipeline en dos pasadas: detección sobre un stream diminuto (320 px de ancho
   por defecto) y extracción a resolución completa solo de los frames que se
   exportan.
@@ -361,6 +370,8 @@ framecut -i pelicula.mp4 --start 00:10:00 --end 00:15:30 --json
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` o `webp`. |
 | `-q, --quality <1-100>` | `90` | Calidad para jpg/webp. WebP con 100 es sin pérdida. |
 | `--sharpest-window <N>` | `3` | Frames tras cada corte que se comparan por nitidez. `1` lo desactiva. |
+| `--keyframe-pos <FLOAT>` | `0.0` | Posición relativa dentro de cada escena (`0.0-1.0`) donde inicia la selección del frame. |
+| `--skip-blank` | no | Descarta escenas cuyos frames sean todos negros o planos vacíos. |
 | `--json` | no | Escribe `scenes.json` en el directorio de salida. |
 | `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg en la pasada de detección. |
 | `--analysis-width <PX>` | `320` | Ancho del stream de detección. |
@@ -425,10 +436,13 @@ Después, en orden de frames:
    último frame anterior al corte, era un flash y se descarta. El enfriamiento
    por sí solo no detecta un flash que ocurre mucho después del corte anterior.
 
-8. **Frame más nítido.** El plano de luma de cada frame se filtra con el kernel
-   Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. Entre los primeros
-   `--sharpest-window` frames de cada escena se exporta el de mayor varianza.
-   La ventana nunca pasa del final de la escena.
+8. **Frame más nítido y no vacío.** El plano de luma de cada frame se filtra
+   con el kernel Laplaciano 3×3 `[0 1 0; 1 −4 1; 0 1 0]`. A partir del inicio
+   de la escena (o de `--keyframe-pos`), entre los `--sharpest-window` frames
+   evaluados se exporta el más nítido que no sea negro ni plano. Si esa ventana
+   inicial está en negro o vacía, `framecut` busca hasta 3 segundos hacia
+   adelante dentro de la escena; con `--skip-blank` se descartan las escenas
+   completamente vacías.
 
 Los timestamps salen del filtro `showinfo` de FFmpeg, que se lee de stderr en
 paralelo, así que las fuentes con frame rate variable quedan bien

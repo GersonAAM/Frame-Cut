@@ -292,6 +292,57 @@ fn hsv_bin(r: u8, g: u8, b: u8) -> usize {
     (h_bin * SAT_BINS + s_bin) * VAL_BINS + v_bin
 }
 
+/// Maximum mean luma (0-255) for a low-contrast frame to be treated as black/dark blank.
+/// Covers both full-range black (0) and limited-range BT.601 black (16) plus compression noise.
+pub const BLANK_DARK_MEAN_MAX: f32 = 20.0;
+/// Maximum luma standard deviation for a dark frame to count as blank rather than a
+/// low-key shot or title card on a black background.
+pub const BLANK_DARK_STDDEV_MAX: f32 = 10.0;
+/// Maximum luma standard deviation for any frame to count as completely flat/featureless.
+pub const BLANK_FLAT_STDDEV_MAX: f32 = 2.5;
+
+/// Brightness summary of a grayscale luma plane, in `[0, 255]`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LumaStats {
+    pub mean: f32,
+    pub stddev: f32,
+}
+
+/// Computes the mean brightness and standard deviation of a luma plane.
+pub fn luma_stats(gray: &[u8]) -> LumaStats {
+    if gray.is_empty() {
+        return LumaStats {
+            mean: 0.0,
+            stddev: 0.0,
+        };
+    }
+    let mut sum: u64 = 0;
+    let mut sum_sq: u64 = 0;
+    for &y in gray {
+        let v = y as u64;
+        sum += v;
+        sum_sq += v * v;
+    }
+    let n = gray.len() as f64;
+    let mean = sum as f64 / n;
+    let var = (sum_sq as f64 / n - mean * mean).max(0.0);
+    LumaStats {
+        mean: mean as f32,
+        stddev: var.sqrt() as f32,
+    }
+}
+
+/// Returns `true` when `gray` is a near-black or completely flat/empty frame with no
+/// meaningful visual detail (while keeping dark shots or title text on black backgrounds).
+pub fn is_blank_luma(gray: &[u8]) -> bool {
+    if gray.is_empty() {
+        return true;
+    }
+    let stats = luma_stats(gray);
+    stats.stddev <= BLANK_FLAT_STDDEV_MAX
+        || (stats.mean <= BLANK_DARK_MEAN_MAX && stats.stddev <= BLANK_DARK_STDDEV_MAX)
+}
+
 /// Variance of the 3x3 Laplacian over the interior of a grayscale image.
 /// Higher means sharper; motion blur and transitions give low values.
 pub fn laplacian_variance(gray: &[u8], width: usize, height: usize) -> f64 {
@@ -1017,6 +1068,25 @@ mod tests {
         let sharp = checkerboard(4);
         let blurred = box_blur(&sharp);
         assert!(laplacian_variance(&sharp, W, H) > laplacian_variance(&blurred, W, H) * 2.0);
+    }
+
+    #[test]
+    fn blank_detection_distinguishes_black_and_flat_from_title_cards() {
+        let black = vec![0u8; W * H];
+        let tv_black = vec![16u8; W * H];
+        let white_flat = vec![245u8; W * H];
+        assert!(is_blank_luma(&black));
+        assert!(is_blank_luma(&tv_black));
+        assert!(is_blank_luma(&white_flat));
+
+        // 2% bright pixels on a black background (like small title text or a spotlight)
+        // must NOT be treated as blank.
+        let mut title_on_black = vec![0u8; W * H];
+        for px in title_on_black.iter_mut().take((W * H) / 50) {
+            *px = 220;
+        }
+        assert!(!is_blank_luma(&title_on_black));
+        assert!(!is_blank_luma(&checkerboard(4)));
     }
 
     #[test]

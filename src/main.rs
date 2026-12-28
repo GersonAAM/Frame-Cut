@@ -121,6 +121,8 @@ fn run(cli: Cli) -> Result<()> {
         } else {
             cli.sharpest_window
         },
+        keyframe_pos: cli.keyframe_pos,
+        skip_blank: cli.skip_blank,
         start_time: cli.start,
         end_time: cli.end,
     };
@@ -180,6 +182,8 @@ fn run(cli: Cli) -> Result<()> {
             flash_len: cli.flash_len,
             hist_weight: cli.hist_weight,
             sharpest_window: cli.sharpest_window,
+            keyframe_pos: cli.keyframe_pos,
+            skip_blank: cli.skip_blank,
             start: cli.start,
             end: cli.end,
             analysis_width: detection.analysis_width,

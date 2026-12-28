@@ -112,9 +112,9 @@ pub fn scenes_without_export(scenes: &[SceneJob]) -> Vec<ExportedScene> {
         .iter()
         .map(|job| ExportedScene {
             index: job.index,
-            frame: job.start_frame,
-            timestamp: format_timestamp(job.start_pts),
-            seconds: round_ms(job.start_pts),
+            frame: job.frame,
+            timestamp: format_timestamp(job.frame_pts),
+            seconds: round_ms(job.frame_pts),
             cut_frame: job.start_frame,
             cut_timestamp: format_timestamp(job.start_pts),
             score: job.score.map(|s| round4(s.combined)),
@@ -382,6 +382,10 @@ fn round4(v: f32) -> f32 {
     (v * 10_000.0).round() / 10_000.0
 }
 
+fn is_zero_f32(v: &f32) -> bool {
+    v.abs() <= f32::EPSILON
+}
+
 /// Parameters recorded in the report.
 #[derive(Debug, Serialize)]
 pub struct ReportSettings {
@@ -391,6 +395,10 @@ pub struct ReportSettings {
     pub flash_len: f64,
     pub hist_weight: f32,
     pub sharpest_window: u32,
+    #[serde(skip_serializing_if = "is_zero_f32")]
+    pub keyframe_pos: f32,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub skip_blank: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub start: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none")]

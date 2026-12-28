@@ -62,6 +62,15 @@ pub struct Cli {
           value_parser = clap::value_parser!(u32).range(1..=120))]
     pub sharpest_window: u32,
 
+    /// Relative position inside each scene (0.0-1.0) where keyframe selection starts
+    /// (e.g. 0.15 picks a frame 15% into the scene).
+    #[arg(long, value_name = "FLOAT", default_value_t = 0.0, value_parser = parse_unit)]
+    pub keyframe_pos: f32,
+
+    /// Discard scenes whose frames are entirely black or featureless (e.g. fade-to-black holds).
+    #[arg(long)]
+    pub skip_blank: bool,
+
     /// Write scenes.json with per-scene metadata into the output directory.
     #[arg(long)]
     pub json: bool,
@@ -226,6 +235,8 @@ mod tests {
         assert_eq!(cli.format, OutputFormat::Jpg);
         assert_eq!(cli.quality, 90);
         assert_eq!(cli.sharpest_window, 3);
+        assert_eq!(cli.keyframe_pos, 0.0);
+        assert!(!cli.skip_blank);
         assert!(cli.start.is_none() && cli.end.is_none());
         assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
     }
@@ -290,6 +301,7 @@ mod tests {
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "-s", "-0.1"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "-q", "0"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "--sharpest-window", "0"]).is_err());
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "--keyframe-pos", "1.2"]).is_err());
         assert!(Cli::try_parse_from(["framecut", "-i", "a", "--min-scene-len", "-1"]).is_err());
     }
 }

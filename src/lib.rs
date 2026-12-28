@@ -40,7 +40,8 @@ use rayon::prelude::*;
 
 use decoder::{DecodedFrame, FfmpegTools, FrameStream, VideoInfo};
 use detector::{
-    laplacian_variance, scene_score, Cut, DetectorConfig, FrameFeatures, ScoreParts, ShotDetector,
+    is_blank_luma, laplacian_variance, scene_score, Cut, DetectorConfig, FrameFeatures, ScoreParts,
+    ShotDetector,
 };
 use error::Result;
 use exporter::SceneJob;
@@ -52,6 +53,8 @@ pub use progress::ProgressReporter;
 const BATCH_SIZE: usize = 64;
 /// Batches buffered between decoding and analysis.
 const BATCH_QUEUE: usize = 4;
+/// Maximum seconds to scan forward inside a scene when the initial keyframe window is blank.
+const MAX_BLANK_LOOKAHEAD_SECS: f64 = 3.0;
 
 /// Configuration for the scene-detection pass.
 #[derive(Debug, Clone)]
@@ -72,6 +75,11 @@ pub struct DetectionOptions {
     pub analysis_width: u32,
     /// Candidate frames after each cut evaluated for sharpness (`1` disables).
     pub sharpest_window: u32,
+    /// Relative position inside each scene (`0.0..=1.0`) where the keyframe window starts
+    /// (`0.0` = scene start, `0.2` = 20% into the scene).
+    pub keyframe_pos: f32,
+    /// Discard scenes whose frames are entirely black or featureless.
+    pub skip_blank: bool,
     /// Optional start timestamp in seconds (`None` starts from the beginning).
     pub start_time: Option<f64>,
     /// Optional end timestamp in seconds (`None` analyzes until the end).
@@ -93,6 +101,8 @@ impl Default for DetectionOptions {
             hist_weight: 0.5,
             analysis_width: 320,
             sharpest_window: 3,
+            keyframe_pos: 0.0,
+            skip_blank: false,
             start_time: None,
             end_time: None,
         }
@@ -114,6 +124,8 @@ struct Analysis {
     pts: Vec<f64>,
     /// Sharpness of every frame; empty when the sharpness window is 1.
     sharpness: Vec<f64>,
+    /// Whether each analyzed frame is black or featureless.
+    blank: Vec<bool>,
     /// Indices of the source keyframes, in increasing order.
     keyframes: Vec<u64>,
     cuts: Vec<Cut>,
@@ -169,6 +181,8 @@ pub fn detect_scenes_with_info(
         &analysis,
         &info,
         opts.sharpest_window as usize,
+        opts.keyframe_pos,
+        opts.skip_blank,
         start_offset,
     );
     Ok(DetectionResult {
@@ -241,13 +255,14 @@ fn analyze(
         opts.flash_len,
     )
     .with_transition_sensitivity(opts.transition_sensitivity);
-    let mut pts_table: Vec<f64> = Vec::with_capacity(
-        info.estimated_frames_in_range(opts.start_time, opts.end_time)
-            .unwrap_or(0) as usize
-            + 16,
-    );
+    let est_cap = info
+        .estimated_frames_in_range(opts.start_time, opts.end_time)
+        .unwrap_or(0) as usize
+        + 16;
+    let mut pts_table: Vec<f64> = Vec::with_capacity(est_cap);
     let evaluate_sharpness = opts.sharpest_window > 1;
     let mut sharpness_table: Vec<f64> = Vec::new();
+    let mut blank_table: Vec<bool> = Vec::with_capacity(est_cap);
     let mut keyframes = Vec::new();
     let mut cuts = Vec::new();
     // Work buffers shared by all batches. `features[0]` holds the last frame of the
@@ -264,6 +279,13 @@ fn analyze(
             .par_iter_mut()
             .zip(&batch)
             .for_each(|(f, frame)| f.update(&frame.data, w, h));
+
+        let blank_done = blank_table.len();
+        blank_table.resize(blank_done + len, false);
+        blank_table[blank_done..]
+            .par_iter_mut()
+            .zip(&features[1..=len])
+            .for_each(|(b, f)| *b = is_blank_luma(&f.luma));
 
         if evaluate_sharpness {
             let done = sharpness_table.len();
@@ -316,6 +338,7 @@ fn analyze(
     Ok(Analysis {
         pts: pts_table,
         sharpness: sharpness_table,
+        blank: blank_table,
         keyframes,
         cuts,
     })
@@ -326,55 +349,149 @@ fn build_scene_jobs(
     analysis: &Analysis,
     info: &VideoInfo,
     window: usize,
+    keyframe_pos: f32,
+    skip_blank: bool,
     start_offset: f64,
 ) -> Vec<SceneJob> {
     let pts = &analysis.pts;
     let total = pts.len() as u64;
     let frame_dur = 1.0 / info.fps;
+    let pos = keyframe_pos.clamp(0.0, 1.0) as f64;
 
     let mut starts: Vec<(u64, Option<ScoreParts>)> = vec![(0, None)];
     starts.extend(analysis.cuts.iter().map(|c| (c.frame, Some(c.score))));
 
-    starts
-        .iter()
-        .enumerate()
-        .map(|(i, &(start, score))| {
-            let end = starts.get(i + 1).map_or(total, |&(f, _)| f);
-            let start_pts = pts[start as usize];
-            let end_pts = if end < total {
-                pts[end as usize]
-            } else {
-                pts[total as usize - 1] + frame_dur
-            };
-            let len = ((end - start) as usize).min(window.max(1));
-            let (frame, sharpness) = sharpest_frame(&analysis.sharpness, start, len);
-            let frame_pts = pts[frame as usize];
-            // Seek halfway between the previous frame and the exported one so that rounding
-            // in the container timestamps cannot land on the wrong frame. When `frame == 0`
-            // and `--start` was requested, reuse the exact seek timestamp from the analysis pass.
-            let seek = if frame == 0 {
-                start_offset
-            } else {
-                let prev = pts[frame as usize - 1];
-                (prev + (frame_pts - prev) * 0.5).max(0.0)
-            };
-            let next_key = analysis.keyframes.partition_point(|&k| k <= frame);
-            let gop_start = next_key.checked_sub(1).map_or(0, |k| analysis.keyframes[k]);
-            SceneJob {
-                index: i + 1,
-                start_frame: start,
-                start_pts,
-                end_frame: end,
-                end_pts,
-                score,
-                frame,
-                frame_pts,
-                sharpness,
-                seek,
-                gop_start,
+    let mut jobs = Vec::with_capacity(starts.len());
+    for (i, &(start, score)) in starts.iter().enumerate() {
+        let end = starts.get(i + 1).map_or(total, |&(f, _)| f);
+        if skip_blank
+            && !analysis.blank.is_empty()
+            && analysis.blank[start as usize..end as usize]
+                .iter()
+                .all(|&b| b)
+        {
+            continue;
+        }
+
+        let start_pts = pts[start as usize];
+        let end_pts = if end < total {
+            pts[end as usize]
+        } else {
+            pts[total as usize - 1] + frame_dur
+        };
+        let scene_frames = (end - start).max(1);
+        let anchor_offset = (((scene_frames - 1) as f64) * pos).round() as u64;
+        let anchor = (start + anchor_offset).min(end - 1);
+        let (frame, sharpness) = pick_scene_keyframe(
+            &analysis.sharpness,
+            &analysis.blank,
+            pts,
+            anchor,
+            end,
+            window.max(1),
+        );
+        let frame_pts = pts[frame as usize];
+        // Seek halfway between the previous frame and the exported one so that rounding
+        // in the container timestamps cannot land on the wrong frame. When `frame == 0`
+        // and `--start` was requested, reuse the exact seek timestamp from the analysis pass.
+        let seek = if frame == 0 {
+            start_offset
+        } else {
+            let prev = pts[frame as usize - 1];
+            (prev + (frame_pts - prev) * 0.5).max(0.0)
+        };
+        let next_key = analysis.keyframes.partition_point(|&k| k <= frame);
+        let gop_start = next_key.checked_sub(1).map_or(0, |k| analysis.keyframes[k]);
+        let index = jobs.len() + 1;
+        jobs.push(SceneJob {
+            index,
+            start_frame: start,
+            start_pts,
+            end_frame: end,
+            end_pts,
+            score,
+            frame,
+            frame_pts,
+            sharpness,
+            seek,
+            gop_start,
+        });
+    }
+    jobs
+}
+
+/// Chooses the sharpest non-blank frame in the `window` starting at `anchor`.
+/// When every frame in that initial window is black/flat, scans forward up to
+/// [`MAX_BLANK_LOOKAHEAD_SECS`] inside the scene (`anchor..end`) to find a real image,
+/// falling back to the initial window if the scene remains blank.
+fn pick_scene_keyframe(
+    sharpness: &[f64],
+    blank: &[bool],
+    pts: &[f64],
+    anchor: u64,
+    end: u64,
+    window: usize,
+) -> (u64, Option<f64>) {
+    let init_len = ((end - anchor) as usize).min(window.max(1));
+    if blank.is_empty() {
+        return sharpest_frame(sharpness, anchor, init_len);
+    }
+
+    if let Some(choice) = sharpest_non_blank(sharpness, blank, anchor, init_len) {
+        return choice;
+    }
+
+    // All frames in the initial window are blank: scan ahead inside the scene.
+    let anchor_pts = pts.get(anchor as usize).copied().unwrap_or(0.0);
+    let scan_start = (anchor as usize + init_len).min(end as usize);
+    let mut first_non_blank = None;
+    for idx in scan_start..end as usize {
+        if let Some(&p) = pts.get(idx) {
+            if p - anchor_pts > MAX_BLANK_LOOKAHEAD_SECS + 1e-6 {
+                break;
             }
-        })
-        .collect()
+        }
+        if !blank[idx] {
+            first_non_blank = Some(idx as u64);
+            break;
+        }
+    }
+
+    if let Some(good_start) = first_non_blank {
+        let good_len = ((end - good_start) as usize).min(window.max(1));
+        if let Some(choice) = sharpest_non_blank(sharpness, blank, good_start, good_len) {
+            return choice;
+        }
+    }
+
+    sharpest_frame(sharpness, anchor, init_len)
+}
+
+/// Picks the sharpest non-blank frame among `len` frames starting at `start`.
+fn sharpest_non_blank(
+    sharpness: &[f64],
+    blank: &[bool],
+    start: u64,
+    len: usize,
+) -> Option<(u64, Option<f64>)> {
+    let first = start as usize;
+    let end = first + len;
+    let mut best: Option<usize> = None;
+    for i in first..end {
+        if blank.get(i).copied().unwrap_or(false) {
+            continue;
+        }
+        match best {
+            None => best = Some(i),
+            Some(prev) if !sharpness.is_empty() && sharpness[i] > sharpness[prev] => {
+                best = Some(i);
+            }
+            _ => {}
+        }
+    }
+    let chosen = best?;
+    let sharp = (!sharpness.is_empty() && len >= 2).then(|| sharpness[chosen]);
+    Some((chosen as u64, sharp))
 }
 
 /// Picks the sharpest of the `len` frames starting at `start`; the earliest one wins ties.
@@ -405,6 +522,79 @@ mod tests {
         assert_eq!(sharpest_frame(&sharpness, 2, 2), (3, Some(9.0)));
         assert_eq!(sharpest_frame(&sharpness, 2, 1), (2, None));
         assert_eq!(sharpest_frame(&[], 2, 3), (2, None));
+    }
+
+    #[test]
+    fn keyframe_picker_skips_leading_blank_frames_and_respects_lookahead() {
+        // Frames 0..5 are blank, frames 5..8 are visible with frame 6 sharpest.
+        let blank = [true, true, true, true, true, false, false, false];
+        let sharpness = [0.0, 0.0, 0.0, 0.0, 0.0, 12.0, 45.0, 20.0];
+        let pts: Vec<f64> = (0..8).map(|i| i as f64 * 0.1).collect();
+        assert_eq!(
+            pick_scene_keyframe(&sharpness, &blank, &pts, 0, 8, 3),
+            (6, Some(45.0))
+        );
+
+        // If the first non-blank frame is past MAX_BLANK_LOOKAHEAD_SECS, fall back to initial window.
+        let far_pts = [0.0, 0.1, 0.2, 1.0, 2.0, 4.5, 4.6, 4.7];
+        assert_eq!(
+            pick_scene_keyframe(&sharpness, &blank, &far_pts, 0, 8, 3),
+            (0, Some(0.0))
+        );
+    }
+
+    #[test]
+    fn build_jobs_supports_skip_blank_and_keyframe_pos() {
+        let info = VideoInfo {
+            width: 320,
+            height: 180,
+            coded_width: 320,
+            coded_height: 180,
+            fps: 10.0,
+            duration: Some(1.0),
+            frame_count: Some(10),
+            codec: "h264".into(),
+            rotation: 0,
+        };
+        let analysis = Analysis {
+            pts: (0..10).map(|i| i as f64 * 0.1).collect(),
+            sharpness: vec![10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 15.0, 50.0, 25.0],
+            // Scene 1 (0..4): visible; Scene 2 (4..7): all blank; Scene 3 (7..10): visible.
+            blank: vec![
+                false, false, false, false, true, true, true, false, false, false,
+            ],
+            keyframes: vec![0],
+            cuts: vec![
+                Cut {
+                    frame: 4,
+                    pts: 0.4,
+                    score: ScoreParts {
+                        hist: 0.8,
+                        spatial: 0.8,
+                        combined: 0.8,
+                    },
+                },
+                Cut {
+                    frame: 7,
+                    pts: 0.7,
+                    score: ScoreParts {
+                        hist: 0.9,
+                        spatial: 0.9,
+                        combined: 0.9,
+                    },
+                },
+            ],
+        };
+
+        let jobs = build_scene_jobs(&analysis, &info, 2, 0.5, true, 0.0);
+        // All-blank middle scene (4..7) is dropped; remaining scenes are re-indexed 1 and 2.
+        assert_eq!(jobs.len(), 2);
+        assert_eq!(jobs[0].index, 1);
+        // Scene 1 has 4 frames (0..4); pos 0.5 anchors at round(3 * 0.5) = frame 2, sharpest of (2,3) is 3.
+        assert_eq!(jobs[0].frame, 3);
+        assert_eq!(jobs[1].index, 2);
+        assert_eq!(jobs[1].start_frame, 7);
+        assert_eq!(jobs[1].frame, 8);
     }
 
     #[test]
