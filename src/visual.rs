@@ -526,6 +526,7 @@ mod tests {
                 seconds: idx as f64,
                 cut_frame: idx as u64 * 24,
                 cut_timestamp: format!("00:00:0{idx}.000"),
+                cut_seconds: idx as f64,
                 score: (idx > 1).then_some(0.75),
                 hist_diff: (idx > 1).then_some(0.70),
                 spatial_diff: (idx > 1).then_some(0.80),

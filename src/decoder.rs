@@ -235,6 +235,32 @@ struct ProbeFormat {
     duration: Option<String>,
 }
 
+/// Runs a one-shot `ffmpeg` command to completion, returning a [`DecoderError::ToolFailed`]
+/// with its stderr output if it exits with a non-zero status.
+pub fn run_ffmpeg(tools: &FfmpegTools, args: &[OsString]) -> Result<()> {
+    let program = tools.program(Tool::Ffmpeg);
+    let out = base_command(program)
+        .args(args)
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|e| spawn_error(program, Tool::Ffmpeg, e))?;
+
+    if !out.status.success() {
+        let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        return Err(DecoderError::ToolFailed {
+            program: program.display().to_string(),
+            status: out.status.to_string(),
+            stderr: if stderr.is_empty() {
+                "(no output)".into()
+            } else {
+                stderr
+            },
+        });
+    }
+    Ok(())
+}
+
 /// Runs ffprobe on the first video stream of `input`.
 pub fn probe(tools: &FfmpegTools, input: &Path) -> Result<VideoInfo> {
     let program = tools.program(Tool::Ffprobe);

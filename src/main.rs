@@ -54,8 +54,13 @@ fn run(cli: Cli) -> Result<()> {
     let (aw, ah) = info.analysis_size(cli.analysis_width);
     let (ew, eh) = info.export_size(cli.max_width);
 
-    let needs_out_dir =
-        !cli.json_only || (want_json && cli.json_out.is_none()) || cli.html || cli.contact_sheet;
+    let needs_out_dir = !cli.json_only
+        || (want_json && cli.json_out.is_none())
+        || cli.html
+        || cli.contact_sheet
+        || cli.csv
+        || cli.edl
+        || cli.split_video;
     if needs_out_dir {
         std::fs::create_dir_all(&cli.output)
             .with_context(|| format!("could not create output directory {}", cli.output.display()))?;
@@ -147,12 +152,22 @@ fn run(cli: Cli) -> Result<()> {
     )?;
     analyze_pb.finish_and_clear();
 
+    let jobs = cli.jobs.map(|j| j as usize).unwrap_or_else(default_jobs);
+    let export_pool = (!cli.json_only || cli.split_video)
+        .then(|| {
+            rayon::ThreadPoolBuilder::new()
+                .num_threads(jobs)
+                .thread_name(|i| format!("export-{i}"))
+                .build()
+                .context("could not create the export thread pool")
+        })
+        .transpose()?;
+
     let exported = if cli.json_only {
         exporter::scenes_without_export(&detection.scenes)
     } else {
-        let jobs = cli.jobs.map(|j| j as usize).unwrap_or_else(default_jobs);
         let settings = ExportSettings {
-            tools,
+            tools: tools.clone(),
             input: cli.input.clone(),
             out_dir: cli.output.clone(),
             format,
@@ -162,11 +177,7 @@ fn run(cli: Cli) -> Result<()> {
             resize: !detection.info.is_native_size(ew, eh),
         };
         let progress = make_bar(detection.scenes.len() as u64, "export", "scenes", cli.quiet);
-        let pool = rayon::ThreadPoolBuilder::new()
-            .num_threads(jobs)
-            .thread_name(|i| format!("export-{i}"))
-            .build()
-            .context("could not create the export thread pool")?;
+        let pool = export_pool.as_ref().expect("pool built for image export");
         let res = pool.install(|| {
             exporter::export_all(
                 &detection.scenes,
@@ -176,6 +187,32 @@ fn run(cli: Cli) -> Result<()> {
         })?;
         progress.finish_and_clear();
         res
+    };
+
+    let split_count = if cli.split_video {
+        let split_settings = exporter::SplitSettings {
+            tools,
+            input: cli.input.clone(),
+            out_dir: cli.output.clone(),
+            mode: if cli.split_copy {
+                exporter::SplitMode::Copy
+            } else {
+                exporter::SplitMode::Accurate
+            },
+        };
+        let progress = make_bar(detection.scenes.len() as u64, "clips", "clips", cli.quiet);
+        let pool = export_pool.as_ref().expect("pool built for clip export");
+        let clips = pool.install(|| {
+            exporter::split_video_scenes(
+                &detection.scenes,
+                &split_settings,
+                Some(&|n| progress.inc(n)),
+            )
+        })?;
+        progress.finish_and_clear();
+        Some(clips.len())
+    } else {
+        None
     };
 
     let report_settings = ReportSettings {
@@ -221,6 +258,23 @@ fn run(cli: Cli) -> Result<()> {
             &detection.info,
             &report_settings,
             detection.total_frames,
+            &exported,
+        )?)
+    } else {
+        None
+    };
+
+    let csv_path = if cli.csv {
+        Some(exporter::write_csv_report(&cli.output, &exported)?)
+    } else {
+        None
+    };
+
+    let edl_path = if cli.edl {
+        Some(exporter::write_edl_report(
+            &cli.output,
+            &cli.input,
+            &detection.info,
             &exported,
         )?)
     } else {
@@ -295,8 +349,17 @@ fn run(cli: Cli) -> Result<()> {
             if let Some(path) = html_path {
                 println!("html: {}", path.display());
             }
+            if let Some(path) = csv_path {
+                println!("csv: {}", path.display());
+            }
+            if let Some(path) = edl_path {
+                println!("edl: {}", path.display());
+            }
             if let Some(path) = contact_sheet_path {
                 println!("contact sheet: {}", path.display());
+            }
+            if let Some(n) = split_count {
+                println!("video clips: {n} -> {}", cli.output.display());
             }
         }
     }

@@ -15,6 +15,10 @@ use crate::detector::ScoreParts;
 use crate::error::{FramecutError, Result};
 use crate::progress::ProgressReporter;
 
+pub use crate::nle::{
+    format_smpte_timecode, split_video_scenes, write_csv_report, write_edl_report, SplitMode,
+    SplitSettings,
+};
 pub use crate::visual::{write_contact_sheet, write_html_report, ContactSheetOptions};
 
 /// Frames worth decoding and discarding to reach the next GOP instead of starting
@@ -94,6 +98,7 @@ pub struct ExportedScene {
     /// First frame of the scene.
     pub cut_frame: u64,
     pub cut_timestamp: String,
+    pub cut_seconds: f64,
     /// Hybrid score of the cut; `null` for the first scene.
     pub score: Option<f32>,
     pub hist_diff: Option<f32>,
@@ -119,6 +124,7 @@ pub fn scenes_without_export(scenes: &[SceneJob]) -> Vec<ExportedScene> {
             seconds: round_ms(job.frame_pts),
             cut_frame: job.start_frame,
             cut_timestamp: format_timestamp(job.start_pts),
+            cut_seconds: round_ms(job.start_pts),
             score: job.score.map(|s| round4(s.combined)),
             hist_diff: job.score.map(|s| round4(s.hist)),
             spatial_diff: job.score.map(|s| round4(s.spatial)),
@@ -260,6 +266,7 @@ fn write_scene(job: &SceneJob, pixels: &[u8], settings: &ExportSettings) -> Resu
         seconds: round_ms(job.frame_pts),
         cut_frame: job.start_frame,
         cut_timestamp: format_timestamp(job.start_pts),
+        cut_seconds: round_ms(job.start_pts),
         score: job.score.map(|s| round4(s.combined)),
         hist_diff: job.score.map(|s| round4(s.hist)),
         spatial_diff: job.score.map(|s| round4(s.spatial)),

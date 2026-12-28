@@ -96,6 +96,22 @@ pub struct Cli {
     #[arg(long)]
     pub html: bool,
 
+    /// Write scenes.csv with per-scene timestamps and scores to the output directory.
+    #[arg(long)]
+    pub csv: bool,
+
+    /// Write a CMX 3600 scenes.edl timeline (for DaVinci Resolve, Premiere, FCP) to the output directory.
+    #[arg(long)]
+    pub edl: bool,
+
+    /// Split the input video into one video clip per detected scene (clip_0001_...mp4).
+    #[arg(long)]
+    pub split_video: bool,
+
+    /// Use fast stream copy (-c copy) instead of frame-accurate H.264 re-encoding with --split-video.
+    #[arg(long)]
+    pub split_copy: bool,
+
     /// Enable FFmpeg hardware-accelerated decoding (-hwaccel auto) in the detection pass.
     #[arg(long)]
     pub hwaccel: bool,
@@ -252,6 +268,7 @@ mod tests {
         assert!(!cli.skip_blank);
         assert!(cli.start.is_none() && cli.end.is_none());
         assert!(!cli.contact_sheet && cli.contact_cols == 4 && !cli.html);
+        assert!(!cli.csv && !cli.edl && !cli.split_video && !cli.split_copy);
         assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
     }
 

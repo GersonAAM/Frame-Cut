@@ -30,6 +30,7 @@ pub mod decoder;
 pub mod detector;
 pub mod error;
 pub mod exporter;
+mod nle;
 pub mod progress;
 mod visual;
 

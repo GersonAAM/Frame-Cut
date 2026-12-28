@@ -27,8 +27,9 @@ report of every cut.
 - Exact timestamps for variable frame-rate video, read from FFmpeg's
   `showinfo` filter.
 - Parallel feature computation and parallel extraction/encoding with `rayon`.
-- `jpg`, `png` and `webp` output; JSON report, tiled contact sheet
-  (`--contact-sheet`), and interactive self-contained HTML report (`--html`).
+- `jpg`, `png` and `webp` output; JSON, CSV (`--csv`), CMX 3600 EDL timelines
+  (`--edl`), tiled contact sheets (`--contact-sheet`), interactive HTML reports
+  (`--html`), and per-scene video clip splitting (`--split-video`).
 - No FFmpeg libraries are linked: `ffmpeg`/`ffprobe` run as subprocesses, so
   the build is a plain `cargo build` on Linux and Windows.
 
@@ -119,6 +120,10 @@ framecut -i movie.mp4 --start 00:10:00 --end 00:15:30 --json
 | `--contact-sheet` | off | Write a tiled `contact_sheet.<ext>` overview image to the output directory. |
 | `--contact-cols <N>` | `4` | Number of columns in the contact sheet grid. |
 | `--html` | off | Write a self-contained visual `scenes.html` report to the output directory. |
+| `--csv` | off | Write `scenes.csv` with per-scene timestamps and scores to the output directory. |
+| `--edl` | off | Write a CMX 3600 `scenes.edl` timeline (Resolve, Premiere, FCP) to the output directory. |
+| `--split-video` | off | Split the input video into one clip per scene (`clip_0001_...mp4`). |
+| `--split-copy` | off | Use lossless stream copy (`-c copy`) with `--split-video` instead of frame-accurate re-encoding. |
 | `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg in the detection pass. |
 | `--analysis-width <PX>` | `320` | Width of the detection stream. |
 | `--max-width <PX>` | original | Downscale exported frames to at most this width. |
@@ -287,8 +292,10 @@ Released under the MIT License. See [LICENSE](LICENSE).
 - Timestamps exactos en video de frame rate variable, leídos del filtro
   `showinfo` de FFmpeg.
 - Cálculo de métricas, extracción y codificación en paralelo con `rayon`.
-- Salida `jpg`, `png` y `webp`; reporte JSON, hoja de contactos en cuadrícula
-  (`--contact-sheet`) y reporte visual HTML autocontenido (`--html`).
+- Salida `jpg`, `png` y `webp`; reportes JSON, CSV (`--csv`), líneas de tiempo
+  CMX 3600 EDL (`--edl`), hojas de contactos (`--contact-sheet`), reportes HTML
+  interactivos (`--html`) y división del video en clips por escena
+  (`--split-video`).
 - No enlaza librerías de FFmpeg: `ffmpeg`/`ffprobe` se ejecutan como
   subprocesos, así que compilar es un simple `cargo build` en Linux y Windows.
 
@@ -379,6 +386,10 @@ framecut -i pelicula.mp4 --start 00:10:00 --end 00:15:30 --json
 | `--contact-sheet` | no | Genera una cuadrícula `contact_sheet.<ext>` con todas las escenas en el directorio de salida. |
 | `--contact-cols <N>` | `4` | Número de columnas de la hoja de contactos. |
 | `--html` | no | Genera un reporte visual interactivo `scenes.html` en el directorio de salida. |
+| `--csv` | no | Escribe `scenes.csv` con marcas de tiempo y puntuaciones por escena. |
+| `--edl` | no | Escribe una línea de tiempo CMX 3600 `scenes.edl` (Resolve, Premiere, FCP). |
+| `--split-video` | no | Corta el video de entrada en un clip por escena (`clip_0001_...mp4`). |
+| `--split-copy` | no | Usa copia directa de streams (`-c copy`) con `--split-video` en vez de recodificar. |
 | `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg en la pasada de detección. |
 | `--analysis-width <PX>` | `320` | Ancho del stream de detección. |
 | `--max-width <PX>` | original | Reduce los frames exportados a este ancho como máximo. |
