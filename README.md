@@ -93,6 +93,9 @@ framecut -i trailer.mov -o thumbs -t 0.25 -s 0.75 --min-scene-len 1.0 --max-widt
 
 # Hard cuts only (disable fade/dissolve detection) and exact cut frame
 framecut -i clip.mp4 -s 0 --sharpest-window 1
+
+# Analyze only a specific time range (accepts seconds or [HH:]MM:SS[.mmm])
+framecut -i movie.mp4 --start 00:10:00 --end 00:15:30 --json
 ```
 
 | Option | Default | Description |
@@ -102,7 +105,9 @@ framecut -i clip.mp4 -s 0 --sharpest-window 1
 | `-t, --threshold <FLOAT>` | `0.32` | Hybrid score needed to start a new scene on a hard cut (0.0-1.0). Lower means more cuts. |
 | `-s, --transition-sensitivity <FLOAT>` | `0.5` | Sensitivity to gradual transitions such as fades and dissolves (0.0-1.0). Higher detects subtler/slower transitions; `0` disables. |
 | `--min-scene-len <SECONDS>` | `0.5` | Minimum time between two cuts. |
-| `--flash-len <SECONDS>` | `0.2` | A cut whose image returns to the previous shot within this time is discarded (0 disables). |
+| `--flash-len <TIME>` | `0.2` | A cut whose image returns to the previous shot within this time is discarded (0 disables). |
+| `--start <TIME>` | start of video | Start analyzing at this timestamp (seconds or `[HH:]MM:SS[.mmm]`). |
+| `--end <TIME>` | end of video | Stop analyzing at this timestamp (seconds or `[HH:]MM:SS[.mmm]`). |
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` or `webp`. |
 | `-q, --quality <1-100>` | `90` | Quality for jpg/webp. WebP at 100 is lossless. |
 | `--sharpest-window <N>` | `3` | Frames after each cut compared by sharpness. `1` disables it. |
@@ -338,6 +343,9 @@ framecut -i trailer.mov -o miniaturas -t 0.25 -s 0.75 --min-scene-len 1.0 --max-
 
 # Solo cortes directos (desactiva fundidos/dissolves) y sin análisis de nitidez
 framecut -i clip.mp4 -s 0 --sharpest-window 1
+
+# Analizar solo un rango de tiempo (acepta segundos o [HH:]MM:SS[.mmm])
+framecut -i pelicula.mp4 --start 00:10:00 --end 00:15:30 --json
 ```
 
 | Opción | Por defecto | Descripción |
@@ -347,7 +355,9 @@ framecut -i clip.mp4 -s 0 --sharpest-window 1
 | `-t, --threshold <FLOAT>` | `0.32` | Puntuación híbrida necesaria para iniciar una escena en un corte directo (0.0-1.0). Más bajo detecta más cortes. |
 | `-s, --transition-sensitivity <FLOAT>` | `0.5` | Sensibilidad para transiciones graduales como fundidos y *dissolves* (0.0-1.0). Más alto detecta transiciones más sutiles o lentas; `0` lo desactiva. |
 | `--min-scene-len <SEGUNDOS>` | `0.5` | Tiempo mínimo entre dos cortes. |
-| `--flash-len <SEGUNDOS>` | `0.2` | Se descarta el corte si la imagen vuelve al plano anterior dentro de este tiempo (0 lo desactiva). |
+| `--flash-len <TIEMPO>` | `0.2` | Se descarta el corte si la imagen vuelve al plano anterior dentro de este tiempo (0 lo desactiva). |
+| `--start <TIEMPO>` | inicio | Empieza a analizar en este instante (segundos o `[HH:]MM:SS[.mmm]`). |
+| `--end <TIEMPO>` | final | Detiene el análisis en este instante (segundos o `[HH:]MM:SS[.mmm]`). |
 | `-f, --format <EXT>` | `jpg` | `jpg`, `png` o `webp`. |
 | `-q, --quality <1-100>` | `90` | Calidad para jpg/webp. WebP con 100 es sin pérdida. |
 | `--sharpest-window <N>` | `3` | Frames tras cada corte que se comparan por nitidez. `1` lo desactiva. |

@@ -29,6 +29,13 @@ fn run(cli: Cli) -> Result<()> {
         bail!("input file not found: {}", cli.input.display());
     }
 
+    let start_sec = cli.start.unwrap_or(0.0);
+    if let Some(end_sec) = cli.end {
+        if end_sec <= start_sec {
+            bail!("--end ({end_sec:.3}s) must be greater than --start ({start_sec:.3}s)");
+        }
+    }
+
     let tools = FfmpegTools {
         ffmpeg: cli.ffmpeg.clone(),
         ffprobe: cli.ffprobe.clone(),
@@ -71,8 +78,18 @@ fn run(cli: Cli) -> Result<()> {
                 String::new()
             },
         );
+        let range_note = match (cli.start, cli.end) {
+            (Some(s), Some(e)) => format!(
+                " | range {}..{}",
+                exporter::format_timestamp(s),
+                exporter::format_timestamp(e)
+            ),
+            (Some(s), None) => format!(" | from {}", exporter::format_timestamp(s)),
+            (None, Some(e)) => format!(" | until {}", exporter::format_timestamp(e)),
+            (None, None) => String::new(),
+        };
         eprintln!(
-            "analysis {aw}x{ah} | export {} | threshold {:.2} | transitions {:.2} | min scene {:.2}s | flash {:.2}s",
+            "analysis {aw}x{ah} | export {} | threshold {:.2} | transitions {:.2} | min scene {:.2}s | flash {:.2}s{range_note}",
             if cli.json_only {
                 "json-only".to_string()
             } else {
@@ -85,7 +102,7 @@ fn run(cli: Cli) -> Result<()> {
         );
     }
 
-    let analyze_pb = match info.estimated_frames() {
+    let analyze_pb = match info.estimated_frames_in_range(cli.start, cli.end) {
         Some(n) => make_bar(n, "analyze", "frames", cli.quiet),
         None => make_spinner("analyze", cli.quiet),
     };
@@ -104,6 +121,8 @@ fn run(cli: Cli) -> Result<()> {
         } else {
             cli.sharpest_window
         },
+        start_time: cli.start,
+        end_time: cli.end,
     };
     let detection = detect_scenes_with_info(
         &cli.input,
@@ -161,6 +180,8 @@ fn run(cli: Cli) -> Result<()> {
             flash_len: cli.flash_len,
             hist_weight: cli.hist_weight,
             sharpest_window: cli.sharpest_window,
+            start: cli.start,
+            end: cli.end,
             analysis_width: detection.analysis_width,
             analysis_height: detection.analysis_height,
             export_width: ew,

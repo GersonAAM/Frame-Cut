@@ -391,6 +391,10 @@ pub struct ReportSettings {
     pub flash_len: f64,
     pub hist_weight: f32,
     pub sharpest_window: u32,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub start: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub end: Option<f64>,
     pub analysis_width: u32,
     pub analysis_height: u32,
     pub export_width: u32,

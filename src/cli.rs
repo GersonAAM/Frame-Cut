@@ -37,8 +37,16 @@ pub struct Cli {
 
     /// Maximum flash duration in seconds: a cut whose image returns to the previous
     /// shot within this time is discarded as a flash (0 disables the check).
-    #[arg(long, value_name = "SECONDS", default_value_t = 0.2, value_parser = parse_non_negative)]
+    #[arg(long, value_name = "TIME", default_value_t = 0.2, value_parser = parse_non_negative)]
     pub flash_len: f64,
+
+    /// Start analyzing at this timestamp (seconds or `[HH:]MM:SS[.mmm]`).
+    #[arg(long, value_name = "TIME", value_parser = parse_timestamp)]
+    pub start: Option<f64>,
+
+    /// Stop analyzing at this timestamp (seconds or `[HH:]MM:SS[.mmm]`).
+    #[arg(long, value_name = "TIME", value_parser = parse_timestamp)]
+    pub end: Option<f64>,
 
     /// Output image format.
     #[arg(short, long, value_name = "EXT", value_enum, default_value_t = OutputFormat::Jpg)]
@@ -156,6 +164,49 @@ fn parse_non_negative(s: &str) -> Result<f64, String> {
     }
 }
 
+/// Parses a non-negative timestamp in seconds (`90`, `12.5`) or `[HH:]MM:SS[.mmm]`.
+pub fn parse_timestamp(s: &str) -> Result<f64, String> {
+    let trimmed = s.trim();
+    if trimmed.is_empty() {
+        return Err("timestamp cannot be empty".into());
+    }
+    if !trimmed.contains(':') {
+        return parse_non_negative(trimmed);
+    }
+
+    let parts: Vec<&str> = trimmed.split(':').collect();
+    let (hours, mins, secs) = match parts.as_slice() {
+        [m, sec] => (0u64, m, sec),
+        [h, m, sec] => {
+            let h: u64 = h
+                .parse()
+                .map_err(|_| format!("invalid hours in timestamp `{s}`"))?;
+            (h, m, sec)
+        }
+        _ => {
+            return Err(format!(
+                "invalid timestamp `{s}`: expected seconds or [HH:]MM:SS[.mmm]"
+            ))
+        }
+    };
+
+    let mins: u64 = mins
+        .parse()
+        .map_err(|_| format!("invalid minutes in timestamp `{s}`"))?;
+    if parts.len() == 3 && mins >= 60 {
+        return Err(format!("minutes in `{s}` must be less than 60"));
+    }
+
+    let secs: f64 = secs
+        .parse()
+        .map_err(|_| format!("invalid seconds in timestamp `{s}`"))?;
+    if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+        return Err(format!("seconds in `{s}` must be in 0..60"));
+    }
+
+    Ok(hours as f64 * 3600.0 + mins as f64 * 60.0 + secs)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -175,7 +226,34 @@ mod tests {
         assert_eq!(cli.format, OutputFormat::Jpg);
         assert_eq!(cli.quality, 90);
         assert_eq!(cli.sharpest_window, 3);
+        assert!(cli.start.is_none() && cli.end.is_none());
         assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
+    }
+
+    #[test]
+    fn start_and_end_timestamps_parse() {
+        let cli = Cli::try_parse_from([
+            "framecut",
+            "-i",
+            "in.mp4",
+            "--start",
+            "01:30.5",
+            "--end",
+            "01:02:03.25",
+        ])
+        .unwrap();
+        assert_eq!(cli.start, Some(90.5));
+        assert_eq!(cli.end, Some(3723.25));
+
+        let secs =
+            Cli::try_parse_from(["framecut", "-i", "in.mp4", "--start", "12.5", "--end", "45"])
+                .unwrap();
+        assert_eq!(secs.start, Some(12.5));
+        assert_eq!(secs.end, Some(45.0));
+
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "--start", "01:60"]).is_err());
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "--end", "01:60:00"]).is_err());
+        assert!(Cli::try_parse_from(["framecut", "-i", "a", "--start", "-5"]).is_err());
     }
 
     #[test]

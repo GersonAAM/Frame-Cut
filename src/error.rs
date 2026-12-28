@@ -17,6 +17,9 @@ pub enum FramecutError {
     #[error("input file not found: {}", .0.display())]
     InputNotFound(PathBuf),
 
+    #[error("invalid time range: --end ({end:.3}s) must be greater than --start ({start:.3}s)")]
+    InvalidTimeRange { start: f64, end: f64 },
+
     #[error("could not probe {}", path.display())]
     Probe {
         path: PathBuf,

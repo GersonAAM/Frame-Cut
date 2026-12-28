@@ -151,10 +151,29 @@ pub struct VideoInfo {
 impl VideoInfo {
     /// Best estimate of the number of frames, used for the progress bar.
     pub fn estimated_frames(&self) -> Option<u64> {
-        self.frame_count
-            .filter(|&n| n > 0)
-            .or_else(|| self.duration.map(|d| (d * self.fps).round() as u64))
-            .filter(|&n| n > 0)
+        self.estimated_frames_in_range(None, None)
+    }
+
+    /// Best estimate of the number of frames inside `[start, end)`.
+    pub fn estimated_frames_in_range(&self, start: Option<f64>, end: Option<f64>) -> Option<u64> {
+        let s = start.unwrap_or(0.0).max(0.0);
+        if s == 0.0 && end.is_none() {
+            return self
+                .frame_count
+                .filter(|&n| n > 0)
+                .or_else(|| self.duration.map(|d| (d * self.fps).round() as u64))
+                .filter(|&n| n > 0);
+        }
+
+        let effective_end = match (end, self.duration) {
+            (Some(e), Some(d)) => e.min(d),
+            (Some(e), None) => e,
+            (None, Some(d)) => d,
+            (None, None) => return None,
+        };
+        let span = (effective_end - s).max(0.0);
+        let frames = (span * self.fps).round() as u64;
+        (frames > 0).then_some(frames)
     }
 
     /// Size of the low-resolution analysis stream for a requested width.
@@ -377,6 +396,7 @@ pub struct FrameStream {
     frame_size: usize,
     width: u32,
     height: u32,
+    pts_offset: f64,
     info_rx: Option<Receiver<FrameInfo>>,
     stderr_thread: Option<JoinHandle<()>>,
     stderr_tail: Arc<Mutex<VecDeque<String>>>,
@@ -390,17 +410,41 @@ impl FrameStream {
     /// real presentation time, taken from ffmpeg's `showinfo` filter, so variable
     /// frame-rate inputs are timed correctly.
     pub fn analysis(tools: &FfmpegTools, input: &Path, width: u32, height: u32) -> Result<Self> {
+        Self::analysis_range(tools, input, width, height, None, None)
+    }
+
+    /// Like [`FrameStream::analysis`], restricted to `[start, end)` seconds.
+    pub fn analysis_range(
+        tools: &FfmpegTools,
+        input: &Path,
+        width: u32,
+        height: u32,
+        start: Option<f64>,
+        end: Option<f64>,
+    ) -> Result<Self> {
         let mut args = common_input_args("info");
         if tools.hwaccel {
             args.push("-hwaccel".into());
             args.push("auto".into());
+        }
+        let start_sec = start.unwrap_or(0.0).max(0.0);
+        if start_sec > 0.0 {
+            args.push("-ss".into());
+            args.push(format!("{start_sec:.6}").into());
+        }
+        if let Some(end_sec) = end {
+            let duration = (end_sec - start_sec).max(0.0);
+            args.push("-t".into());
+            args.push(format!("{duration:.6}").into());
         }
         args.push("-i".into());
         args.push(input.as_os_str().to_owned());
         args.extend(output_args(&format!(
             "scale={width}:{height}:flags=area,format=rgb24,showinfo"
         )));
-        Self::spawn(tools, args, width, height, true)
+        let mut stream = Self::spawn(tools, args, width, height, true)?;
+        stream.pts_offset = start_sec;
+        Ok(stream)
     }
 
     /// Opens a full-quality stream that seeks to `seek` seconds and outputs only
@@ -503,6 +547,7 @@ impl FrameStream {
             frame_size,
             width,
             height,
+            pts_offset: 0.0,
             info_rx: parse_info.then_some(info_rx),
             stderr_thread: Some(stderr_thread),
             stderr_tail,
@@ -550,9 +595,10 @@ impl FrameStream {
 
         let index = self.frames_read;
         self.frames_read += 1;
+        let pts_offset = self.pts_offset;
         Ok(Some(DecodedFrame {
             index,
-            pts: info.map(|i| i.pts),
+            pts: info.map(|i| i.pts + pts_offset),
             keyframe: info.is_some_and(|i| i.keyframe),
             data,
         }))
@@ -739,6 +785,8 @@ mod tests {
         assert!(info.is_native_size(1080, 1920));
         assert!(!info.is_native_size(540, 960));
         assert_eq!(info.estimated_frames(), Some(300));
+        assert_eq!(info.estimated_frames_in_range(Some(2.0), Some(5.0)), Some(90));
+        assert_eq!(info.estimated_frames_in_range(Some(8.0), Some(20.0)), Some(60));
         assert_eq!(info.duration, Some(10.0));
 
         let json = r#"{"streams": [{"width": 720, "height": 576, "avg_frame_rate": "25/1",
