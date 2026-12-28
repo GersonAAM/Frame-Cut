@@ -34,6 +34,7 @@ mod nle;
 pub mod progress;
 mod visual;
 
+use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::mpsc;
 use std::thread;
@@ -57,6 +58,9 @@ const BATCH_SIZE: usize = 64;
 const BATCH_QUEUE: usize = 4;
 /// Maximum seconds to scan forward inside a scene when the initial keyframe window is blank.
 const MAX_BLANK_LOOKAHEAD_SECS: f64 = 3.0;
+/// Extra safety margin (beyond `flash_len`) covering gradual-transition settling before
+/// evicting analyzed frame metadata from the streaming ring buffer.
+const STREAM_CUT_HORIZON_MARGIN_SECS: f64 = 2.5;
 
 /// Configuration for the scene-detection pass.
 #[derive(Debug, Clone)]
@@ -121,16 +125,327 @@ pub struct DetectionResult {
     pub scenes: Vec<SceneJob>,
 }
 
-/// Raw output of frame-level analysis before grouping into scenes.
-struct Analysis {
-    pts: Vec<f64>,
-    /// Sharpness of every frame; empty when the sharpness window is 1.
-    sharpness: Vec<f64>,
-    /// Whether each analyzed frame is black or featureless.
-    blank: Vec<bool>,
-    /// Indices of the source keyframes, in increasing order.
-    keyframes: Vec<u64>,
-    cuts: Vec<Cut>,
+/// Summary returned by [`detect_scenes_streaming`] and [`detect_scenes_with_info_streaming`].
+#[derive(Debug, Clone)]
+pub struct DetectionSummary {
+    pub info: VideoInfo,
+    pub analysis_width: u32,
+    pub analysis_height: u32,
+    pub total_frames: u64,
+    pub scene_count: usize,
+}
+
+/// Per-frame metadata retained in the bounded streaming ring buffer until its scene
+/// keyframe and cut boundaries are finalized.
+#[derive(Debug, Clone, Copy)]
+struct FrameMeta {
+    pts: f64,
+    prev_pts: f64,
+    sharpness: f64,
+    blank: bool,
+    gop_start: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct LockedKeyframe {
+    frame: u64,
+    frame_pts: f64,
+    sharpness: Option<f64>,
+    seek: f64,
+    gop_start: u64,
+}
+
+/// Builds [`SceneJob`]s incrementally as frames and cuts arrive, evicting old per-frame
+/// metadata so memory stays bounded even on multi-hour videos or continuous streams.
+struct StreamingSceneBuilder {
+    fps: f64,
+    window: usize,
+    evaluate_sharpness: bool,
+    keyframe_pos: f32,
+    skip_blank: bool,
+    start_offset: f64,
+    cut_horizon_secs: f64,
+    /// Buffered frames starting at global frame index `buf_base`.
+    buffer: VecDeque<FrameMeta>,
+    buf_base: u64,
+    total_frames: u64,
+    last_pts: f64,
+    last_keyframe: u64,
+    /// Currently open scene awaiting its closing cut (or end of stream).
+    open_start: u64,
+    open_start_pts: f64,
+    open_score: Option<ScoreParts>,
+    evicted_all_blank: bool,
+    locked_keyframe: Option<LockedKeyframe>,
+    next_scene_index: usize,
+}
+
+impl StreamingSceneBuilder {
+    fn new(opts: &DetectionOptions, fps: f64, start_offset: f64) -> Self {
+        let window = (opts.sharpest_window as usize).max(1);
+        Self {
+            fps,
+            window,
+            evaluate_sharpness: window > 1,
+            keyframe_pos: opts.keyframe_pos.clamp(0.0, 1.0),
+            skip_blank: opts.skip_blank,
+            start_offset,
+            cut_horizon_secs: opts.flash_len.max(0.0) + STREAM_CUT_HORIZON_MARGIN_SECS,
+            buffer: VecDeque::with_capacity(256),
+            buf_base: 0,
+            total_frames: 0,
+            last_pts: start_offset,
+            last_keyframe: 0,
+            open_start: 0,
+            open_start_pts: start_offset,
+            open_score: None,
+            evicted_all_blank: true,
+            locked_keyframe: None,
+            next_scene_index: 1,
+        }
+    }
+
+    fn push_frame(&mut self, index: u64, pts: f64, keyframe: bool, sharpness: f64, blank: bool) {
+        if keyframe || index == 0 {
+            if keyframe {
+                self.last_keyframe = index;
+            }
+        }
+        let prev_pts = if index == 0 {
+            self.start_offset
+        } else {
+            self.last_pts
+        };
+        if index == 0 {
+            self.open_start = 0;
+            self.open_start_pts = pts;
+        }
+        self.buffer.push_back(FrameMeta {
+            pts,
+            prev_pts,
+            sharpness,
+            blank,
+            gop_start: self.last_keyframe,
+        });
+        self.last_pts = pts;
+        self.total_frames = index + 1;
+    }
+
+    /// Closes the open scene at `cut.frame` and opens the next scene, returning the
+    /// finalized [`SceneJob`] unless `--skip-blank` discarded it.
+    fn on_cut(&mut self, cut: Cut) -> Option<SceneJob> {
+        if cut.frame <= self.open_start || cut.frame < self.buf_base {
+            return None;
+        }
+        let cut_rel = (cut.frame - self.buf_base) as usize;
+        if cut_rel >= self.buffer.len() {
+            return None;
+        }
+
+        let end_pts = self.buffer[cut_rel].pts;
+        let job = self.finalize_open_scene(cut.frame, end_pts, cut_rel);
+
+        // Drop all frames belonging to the closed scene so `buf_base == cut.frame`.
+        for _ in 0..cut_rel {
+            self.buffer.pop_front();
+        }
+        self.buf_base = cut.frame;
+        self.open_start = cut.frame;
+        self.open_start_pts = end_pts;
+        self.open_score = Some(cut.score);
+        self.evicted_all_blank = true;
+        self.locked_keyframe = None;
+
+        job
+    }
+
+    /// Locks the open scene's keyframe and evicts old frames once they are safely behind
+    /// both the keyframe selection window and the detector's confirmation horizon.
+    fn evict_settled(&mut self) {
+        // When `keyframe_pos > 0`, the anchor depends on the scene's final length, so
+        // frames of the open scene are kept until `on_cut` closes it.
+        if self.keyframe_pos > 0.0 || self.buffer.is_empty() {
+            return;
+        }
+
+        let min_cut_pts = self.last_pts - self.cut_horizon_secs;
+        // Find how many buffered frames sit strictly before `min_cut_pts` (leaving at least 1).
+        let max_evict = self.buffer.len().saturating_sub(1);
+        let mut safe_rel = 0usize;
+        while safe_rel < max_evict && self.buffer[safe_rel].pts < min_cut_pts {
+            safe_rel += 1;
+        }
+        if safe_rel == 0 {
+            return;
+        }
+
+        if self.locked_keyframe.is_none() {
+            debug_assert_eq!(self.buf_base, self.open_start);
+            if !self.can_lock_keyframe(safe_rel) {
+                return;
+            }
+            self.locked_keyframe = Some(self.compute_keyframe_in_prefix(safe_rel));
+        }
+
+        for _ in 0..safe_rel {
+            if let Some(popped) = self.buffer.pop_front() {
+                self.evicted_all_blank &= popped.blank;
+                self.buf_base += 1;
+            }
+        }
+    }
+
+    /// Whether `buffer[0..safe_rel]` already contains every frame that `pick_scene_keyframe`
+    /// could ever inspect for `open_start..end` for any `end >= buf_base + safe_rel`.
+    fn can_lock_keyframe(&self, safe_rel: usize) -> bool {
+        if safe_rel < self.window {
+            return false;
+        }
+        if self.buffer.range(..self.window).any(|m| !m.blank) {
+            return true;
+        }
+        for idx in self.window..safe_rel {
+            let meta = &self.buffer[idx];
+            if meta.pts - self.open_start_pts > MAX_BLANK_LOOKAHEAD_SECS + 1e-6 {
+                return true;
+            }
+            if !meta.blank {
+                return idx + self.window <= safe_rel;
+            }
+        }
+        false
+    }
+
+    fn compute_keyframe_in_prefix(&self, end_rel: usize) -> LockedKeyframe {
+        let scene_frames = (end_rel as u64).max(1);
+        let pos = self.keyframe_pos as f64;
+        let anchor_rel = ((((scene_frames - 1) as f64) * pos).round() as usize).min(end_rel - 1);
+        let (chosen_rel, sharpness) = self.pick_from_deque(anchor_rel, end_rel);
+        let meta = &self.buffer[chosen_rel];
+        let frame = self.buf_base + chosen_rel as u64;
+        let seek = if frame == 0 {
+            self.start_offset
+        } else {
+            (meta.prev_pts + (meta.pts - meta.prev_pts) * 0.5).max(0.0)
+        };
+        LockedKeyframe {
+            frame,
+            frame_pts: meta.pts,
+            sharpness,
+            seek,
+            gop_start: meta.gop_start,
+        }
+    }
+
+    fn pick_from_deque(&self, anchor_rel: usize, end_rel: usize) -> (usize, Option<f64>) {
+        let init_len = (end_rel - anchor_rel).min(self.window);
+        if let Some(choice) = self.sharpest_non_blank_in_deque(anchor_rel, init_len) {
+            return choice;
+        }
+
+        let anchor_pts = self.buffer[anchor_rel].pts;
+        let scan_start = (anchor_rel + init_len).min(end_rel);
+        let mut first_non_blank = None;
+        for idx in scan_start..end_rel {
+            if self.buffer[idx].pts - anchor_pts > MAX_BLANK_LOOKAHEAD_SECS + 1e-6 {
+                break;
+            }
+            if !self.buffer[idx].blank {
+                first_non_blank = Some(idx);
+                break;
+            }
+        }
+
+        if let Some(good_start) = first_non_blank {
+            let good_len = (end_rel - good_start).min(self.window);
+            if let Some(choice) = self.sharpest_non_blank_in_deque(good_start, good_len) {
+                return choice;
+            }
+        }
+
+        self.sharpest_any_in_deque(anchor_rel, init_len)
+    }
+
+    fn sharpest_non_blank_in_deque(&self, start_rel: usize, len: usize) -> Option<(usize, Option<f64>)> {
+        let mut best: Option<usize> = None;
+        for i in start_rel..start_rel + len {
+            let meta = &self.buffer[i];
+            if meta.blank {
+                continue;
+            }
+            match best {
+                None => best = Some(i),
+                Some(prev)
+                    if self.evaluate_sharpness && meta.sharpness > self.buffer[prev].sharpness =>
+                {
+                    best = Some(i);
+                }
+                _ => {}
+            }
+        }
+        let chosen = best?;
+        let sharp = (self.evaluate_sharpness && len >= 2).then(|| self.buffer[chosen].sharpness);
+        Some((chosen, sharp))
+    }
+
+    fn sharpest_any_in_deque(&self, start_rel: usize, len: usize) -> (usize, Option<f64>) {
+        if !self.evaluate_sharpness || len < 2 {
+            return (start_rel, None);
+        }
+        let mut best = start_rel;
+        for i in start_rel + 1..start_rel + len {
+            if self.buffer[i].sharpness > self.buffer[best].sharpness {
+                best = i;
+            }
+        }
+        (best, Some(self.buffer[best].sharpness))
+    }
+
+    fn finalize_open_scene(&mut self, end_frame: u64, end_pts: f64, end_rel: usize) -> Option<SceneJob> {
+        let all_blank = self.evicted_all_blank && self.buffer.range(..end_rel).all(|m| m.blank);
+        if self.skip_blank && all_blank {
+            return None;
+        }
+
+        let lk = self
+            .locked_keyframe
+            .take()
+            .unwrap_or_else(|| self.compute_keyframe_in_prefix(end_rel));
+        let index = self.next_scene_index;
+        self.next_scene_index += 1;
+        Some(SceneJob {
+            index,
+            start_frame: self.open_start,
+            start_pts: self.open_start_pts,
+            end_frame,
+            end_pts,
+            score: self.open_score,
+            frame: lk.frame,
+            frame_pts: lk.frame_pts,
+            sharpness: lk.sharpness,
+            seek: lk.seek,
+            gop_start: lk.gop_start,
+        })
+    }
+
+    fn finish(mut self, trailing_cut: Option<Cut>, mut emit: impl FnMut(SceneJob)) -> u64 {
+        if self.total_frames == 0 {
+            return 0;
+        }
+        if let Some(cut) = trailing_cut {
+            if let Some(job) = self.on_cut(cut) {
+                emit(job);
+            }
+        }
+        let end_pts = self.last_pts + 1.0 / self.fps;
+        let end_rel = self.buffer.len();
+        if end_rel > 0 || self.locked_keyframe.is_some() {
+            if let Some(job) = self.finalize_open_scene(self.total_frames, end_pts, end_rel) {
+                emit(job);
+            }
+        }
+        self.total_frames
+    }
 }
 
 /// Probes `input`, runs the low-resolution shot-boundary detection pass, and
@@ -161,6 +476,52 @@ pub fn detect_scenes_with_info(
     opts: &DetectionOptions,
     progress: Option<&dyn ProgressReporter>,
 ) -> Result<DetectionResult> {
+    let mut scenes = Vec::new();
+    let summary =
+        detect_scenes_with_info_streaming(input, info, opts, progress, |job| scenes.push(job))?;
+    Ok(DetectionResult {
+        info: summary.info,
+        analysis_width: summary.analysis_width,
+        analysis_height: summary.analysis_height,
+        total_frames: summary.total_frames,
+        scenes,
+    })
+}
+
+/// Probes `input` and streams each detected [`SceneJob`] to `on_scene` as soon as its
+/// closing cut is confirmed, keeping per-frame memory bounded instead of buffering
+/// frame tables for the entire video.
+pub fn detect_scenes_streaming<F>(
+    input: &Path,
+    opts: &DetectionOptions,
+    progress: Option<&dyn ProgressReporter>,
+    on_scene: F,
+) -> Result<DetectionSummary>
+where
+    F: FnMut(SceneJob),
+{
+    if !input.is_file() {
+        return Err(FramecutError::InputNotFound(input.to_path_buf()));
+    }
+
+    let info = decoder::probe(&opts.tools, input).map_err(|source| FramecutError::Probe {
+        path: input.to_path_buf(),
+        source,
+    })?;
+    detect_scenes_with_info_streaming(input, info, opts, progress, on_scene)
+}
+
+/// Same as [`detect_scenes_streaming`], for callers that already ran [`decoder::probe`].
+pub fn detect_scenes_with_info_streaming<F>(
+    input: &Path,
+    info: VideoInfo,
+    opts: &DetectionOptions,
+    progress: Option<&dyn ProgressReporter>,
+    mut on_scene: F,
+) -> Result<DetectionSummary>
+where
+    F: FnMut(SceneJob),
+{
     let start_offset = opts.start_time.unwrap_or(0.0).max(0.0);
     if let Some(end) = opts.end_time {
         if !end.is_finite() || end <= start_offset {
@@ -172,38 +533,36 @@ pub fn detect_scenes_with_info(
     }
 
     let (aw, ah) = info.analysis_size(opts.analysis_width);
-
-    let analysis = analyze(input, opts, &info, aw, ah, progress)?;
-    let total_frames = analysis.pts.len() as u64;
+    let mut scene_count = 0usize;
+    let total_frames = analyze_streaming(input, opts, &info, aw, ah, progress, |job| {
+        scene_count += 1;
+        on_scene(job);
+    })?;
     if total_frames == 0 {
         return Err(FramecutError::NoFrames(input.to_path_buf()));
     }
 
-    let scenes = build_scene_jobs(
-        &analysis,
-        &info,
-        opts.sharpest_window as usize,
-        opts.keyframe_pos,
-        opts.skip_blank,
-        start_offset,
-    );
-    Ok(DetectionResult {
+    Ok(DetectionSummary {
         info,
         analysis_width: aw,
         analysis_height: ah,
         total_frames,
-        scenes,
+        scene_count,
     })
 }
 
-fn analyze(
+fn analyze_streaming<F>(
     input: &Path,
     opts: &DetectionOptions,
     info: &VideoInfo,
     aw: u32,
     ah: u32,
     progress: Option<&dyn ProgressReporter>,
-) -> Result<Analysis> {
+    mut on_scene: F,
+) -> Result<u64>
+where
+    F: FnMut(SceneJob),
+{
     let start_offset = opts.start_time.unwrap_or(0.0).max(0.0);
     let stream = FrameStream::analysis_range(
         &opts.tools,
@@ -257,42 +616,33 @@ fn analyze(
         opts.flash_len,
     )
     .with_transition_sensitivity(opts.transition_sensitivity);
-    let est_cap = info
-        .estimated_frames_in_range(opts.start_time, opts.end_time)
-        .unwrap_or(0) as usize
-        + 16;
-    let mut pts_table: Vec<f64> = Vec::with_capacity(est_cap);
     let evaluate_sharpness = opts.sharpest_window > 1;
-    let mut sharpness_table: Vec<f64> = Vec::new();
-    let mut blank_table: Vec<bool> = Vec::with_capacity(est_cap);
-    let mut keyframes = Vec::new();
-    let mut cuts = Vec::new();
-    // Work buffers shared by all batches. `features[0]` holds the last frame of the
-    // previous batch, and frame `i` of the current one is at `features[i + 1]`.
+    let mut builder = StreamingSceneBuilder::new(opts, info.fps, start_offset);
+
+    // Work buffers reused across every batch (bounded O(BATCH_SIZE) allocations).
     let mut features = vec![FrameFeatures::default(); BATCH_SIZE + 1];
+    let mut batch_sharpness = vec![0.0f64; BATCH_SIZE];
+    let mut batch_blank = vec![false; BATCH_SIZE];
     let mut scores: Vec<Option<ScoreParts>> = Vec::with_capacity(BATCH_SIZE);
     let fps = info.fps;
     let hist_weight = opts.hist_weight;
+    let mut seen_any = false;
 
     for batch in rx {
         let len = batch.len();
-        let has_previous = !pts_table.is_empty();
+        let has_previous = seen_any;
         features[1..=len]
             .par_iter_mut()
             .zip(&batch)
             .for_each(|(f, frame)| f.update(&frame.data, w, h));
 
-        let blank_done = blank_table.len();
-        blank_table.resize(blank_done + len, false);
-        blank_table[blank_done..]
+        batch_blank[..len]
             .par_iter_mut()
             .zip(&features[1..=len])
             .for_each(|(b, f)| *b = is_blank_luma(&f.luma));
 
         if evaluate_sharpness {
-            let done = sharpness_table.len();
-            sharpness_table.resize(done + len, 0.0);
-            sharpness_table[done..]
+            batch_sharpness[..len]
                 .par_iter_mut()
                 .zip(&features[1..=len])
                 .for_each(|(s, f)| *s = laplacian_variance(&f.luma, w, h));
@@ -308,20 +658,27 @@ fn analyze(
 
         for (i, (frame, score)) in batch.iter().zip(&scores).enumerate() {
             let pts = frame.pts.unwrap_or(start_offset + frame.index as f64 / fps);
-            pts_table.push(pts);
-            if frame.keyframe {
-                keyframes.push(frame.index);
-            }
+            let sharp = if evaluate_sharpness {
+                batch_sharpness[i]
+            } else {
+                0.0
+            };
+            builder.push_frame(frame.index, pts, frame.keyframe, sharp, batch_blank[i]);
+
             match score {
                 Some(s) => {
                     let (before, current) = (&features[i], &features[i + 1]);
                     if let Some(cut) = detector.push(frame.index, pts, before, current, *s) {
-                        cuts.push(cut);
+                        if let Some(job) = builder.on_cut(cut) {
+                            on_scene(job);
+                        }
                     }
                 }
                 None => detector.start(pts),
             }
         }
+        builder.evict_settled();
+        seen_any = true;
 
         if let Some(progress) = progress {
             progress.advance(len as u64);
@@ -331,191 +688,98 @@ fn analyze(
         let _ = recycle_tx.send(batch);
     }
 
-    cuts.extend(detector.finish());
+    let trailing_cut = detector.finish();
+    let total_frames = builder.finish(trailing_cut, &mut on_scene);
     reader
         .join()
         .map_err(|_| FramecutError::DecoderPanicked)?
         .map_err(FramecutError::Decoding)?;
 
-    Ok(Analysis {
-        pts: pts_table,
-        sharpness: sharpness_table,
-        blank: blank_table,
-        keyframes,
-        cuts,
-    })
-}
-
-/// Turns the cut list into per-scene export jobs.
-fn build_scene_jobs(
-    analysis: &Analysis,
-    info: &VideoInfo,
-    window: usize,
-    keyframe_pos: f32,
-    skip_blank: bool,
-    start_offset: f64,
-) -> Vec<SceneJob> {
-    let pts = &analysis.pts;
-    let total = pts.len() as u64;
-    let frame_dur = 1.0 / info.fps;
-    let pos = keyframe_pos.clamp(0.0, 1.0) as f64;
-
-    let mut starts: Vec<(u64, Option<ScoreParts>)> = vec![(0, None)];
-    starts.extend(analysis.cuts.iter().map(|c| (c.frame, Some(c.score))));
-
-    let mut jobs = Vec::with_capacity(starts.len());
-    for (i, &(start, score)) in starts.iter().enumerate() {
-        let end = starts.get(i + 1).map_or(total, |&(f, _)| f);
-        if skip_blank
-            && !analysis.blank.is_empty()
-            && analysis.blank[start as usize..end as usize]
-                .iter()
-                .all(|&b| b)
-        {
-            continue;
-        }
-
-        let start_pts = pts[start as usize];
-        let end_pts = if end < total {
-            pts[end as usize]
-        } else {
-            pts[total as usize - 1] + frame_dur
-        };
-        let scene_frames = (end - start).max(1);
-        let anchor_offset = (((scene_frames - 1) as f64) * pos).round() as u64;
-        let anchor = (start + anchor_offset).min(end - 1);
-        let (frame, sharpness) = pick_scene_keyframe(
-            &analysis.sharpness,
-            &analysis.blank,
-            pts,
-            anchor,
-            end,
-            window.max(1),
-        );
-        let frame_pts = pts[frame as usize];
-        // Seek halfway between the previous frame and the exported one so that rounding
-        // in the container timestamps cannot land on the wrong frame. When `frame == 0`
-        // and `--start` was requested, reuse the exact seek timestamp from the analysis pass.
-        let seek = if frame == 0 {
-            start_offset
-        } else {
-            let prev = pts[frame as usize - 1];
-            (prev + (frame_pts - prev) * 0.5).max(0.0)
-        };
-        let next_key = analysis.keyframes.partition_point(|&k| k <= frame);
-        let gop_start = next_key.checked_sub(1).map_or(0, |k| analysis.keyframes[k]);
-        let index = jobs.len() + 1;
-        jobs.push(SceneJob {
-            index,
-            start_frame: start,
-            start_pts,
-            end_frame: end,
-            end_pts,
-            score,
-            frame,
-            frame_pts,
-            sharpness,
-            seek,
-            gop_start,
-        });
-    }
-    jobs
-}
-
-/// Chooses the sharpest non-blank frame in the `window` starting at `anchor`.
-/// When every frame in that initial window is black/flat, scans forward up to
-/// [`MAX_BLANK_LOOKAHEAD_SECS`] inside the scene (`anchor..end`) to find a real image,
-/// falling back to the initial window if the scene remains blank.
-fn pick_scene_keyframe(
-    sharpness: &[f64],
-    blank: &[bool],
-    pts: &[f64],
-    anchor: u64,
-    end: u64,
-    window: usize,
-) -> (u64, Option<f64>) {
-    let init_len = ((end - anchor) as usize).min(window.max(1));
-    if blank.is_empty() {
-        return sharpest_frame(sharpness, anchor, init_len);
-    }
-
-    if let Some(choice) = sharpest_non_blank(sharpness, blank, anchor, init_len) {
-        return choice;
-    }
-
-    // All frames in the initial window are blank: scan ahead inside the scene.
-    let anchor_pts = pts.get(anchor as usize).copied().unwrap_or(0.0);
-    let scan_start = (anchor as usize + init_len).min(end as usize);
-    let mut first_non_blank = None;
-    for idx in scan_start..end as usize {
-        if let Some(&p) = pts.get(idx) {
-            if p - anchor_pts > MAX_BLANK_LOOKAHEAD_SECS + 1e-6 {
-                break;
-            }
-        }
-        if !blank[idx] {
-            first_non_blank = Some(idx as u64);
-            break;
-        }
-    }
-
-    if let Some(good_start) = first_non_blank {
-        let good_len = ((end - good_start) as usize).min(window.max(1));
-        if let Some(choice) = sharpest_non_blank(sharpness, blank, good_start, good_len) {
-            return choice;
-        }
-    }
-
-    sharpest_frame(sharpness, anchor, init_len)
-}
-
-/// Picks the sharpest non-blank frame among `len` frames starting at `start`.
-fn sharpest_non_blank(
-    sharpness: &[f64],
-    blank: &[bool],
-    start: u64,
-    len: usize,
-) -> Option<(u64, Option<f64>)> {
-    let first = start as usize;
-    let end = first + len;
-    let mut best: Option<usize> = None;
-    for i in first..end {
-        if blank.get(i).copied().unwrap_or(false) {
-            continue;
-        }
-        match best {
-            None => best = Some(i),
-            Some(prev) if !sharpness.is_empty() && sharpness[i] > sharpness[prev] => {
-                best = Some(i);
-            }
-            _ => {}
-        }
-    }
-    let chosen = best?;
-    let sharp = (!sharpness.is_empty() && len >= 2).then(|| sharpness[chosen]);
-    Some((chosen as u64, sharp))
-}
-
-/// Picks the sharpest of the `len` frames starting at `start`; the earliest one wins ties.
-/// Returns `start` without a sharpness value when there is nothing to compare.
-fn sharpest_frame(sharpness: &[f64], start: u64, len: usize) -> (u64, Option<f64>) {
-    let first = start as usize;
-    if len < 2 || sharpness.is_empty() {
-        return (start, None);
-    }
-    let mut best = first;
-    for i in first + 1..first + len {
-        if sharpness[i] > sharpness[best] {
-            best = i;
-        }
-    }
-    (best as u64, Some(sharpness[best]))
+    Ok(total_frames)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::process::Command;
+
+    fn pick_scene_keyframe(
+        sharpness: &[f64],
+        blank: &[bool],
+        pts: &[f64],
+        anchor: u64,
+        end: u64,
+        window: usize,
+    ) -> (u64, Option<f64>) {
+        let init_len = ((end - anchor) as usize).min(window.max(1));
+        if blank.is_empty() {
+            return sharpest_frame(sharpness, anchor, init_len);
+        }
+        if let Some(choice) = sharpest_non_blank(sharpness, blank, anchor, init_len) {
+            return choice;
+        }
+        let anchor_pts = pts.get(anchor as usize).copied().unwrap_or(0.0);
+        let scan_start = (anchor as usize + init_len).min(end as usize);
+        let mut first_non_blank = None;
+        for idx in scan_start..end as usize {
+            if let Some(&p) = pts.get(idx) {
+                if p - anchor_pts > MAX_BLANK_LOOKAHEAD_SECS + 1e-6 {
+                    break;
+                }
+            }
+            if !blank[idx] {
+                first_non_blank = Some(idx as u64);
+                break;
+            }
+        }
+        if let Some(good_start) = first_non_blank {
+            let good_len = ((end - good_start) as usize).min(window.max(1));
+            if let Some(choice) = sharpest_non_blank(sharpness, blank, good_start, good_len) {
+                return choice;
+            }
+        }
+        sharpest_frame(sharpness, anchor, init_len)
+    }
+
+    fn sharpest_non_blank(
+        sharpness: &[f64],
+        blank: &[bool],
+        start: u64,
+        len: usize,
+    ) -> Option<(u64, Option<f64>)> {
+        let first = start as usize;
+        let end = first + len;
+        let mut best: Option<usize> = None;
+        for i in first..end {
+            if blank.get(i).copied().unwrap_or(false) {
+                continue;
+            }
+            match best {
+                None => best = Some(i),
+                Some(prev) if !sharpness.is_empty() && sharpness[i] > sharpness[prev] => {
+                    best = Some(i);
+                }
+                _ => {}
+            }
+        }
+        let chosen = best?;
+        let sharp = (!sharpness.is_empty() && len >= 2).then(|| sharpness[chosen]);
+        Some((chosen as u64, sharp))
+    }
+
+    fn sharpest_frame(sharpness: &[f64], start: u64, len: usize) -> (u64, Option<f64>) {
+        let first = start as usize;
+        if len < 2 || sharpness.is_empty() {
+            return (start, None);
+        }
+        let mut best = first;
+        for i in first + 1..first + len {
+            if sharpness[i] > sharpness[best] {
+                best = i;
+            }
+        }
+        (best as u64, Some(sharpness[best]))
+    }
 
     #[test]
     fn sharpest_frame_stays_in_window() {
@@ -547,27 +811,29 @@ mod tests {
 
     #[test]
     fn build_jobs_supports_skip_blank_and_keyframe_pos() {
-        let info = VideoInfo {
-            width: 320,
-            height: 180,
-            coded_width: 320,
-            coded_height: 180,
-            fps: 10.0,
-            duration: Some(1.0),
-            frame_count: Some(10),
-            codec: "h264".into(),
-            rotation: 0,
+        let opts = DetectionOptions {
+            sharpest_window: 2,
+            keyframe_pos: 0.5,
+            skip_blank: true,
+            ..DetectionOptions::default()
         };
-        let analysis = Analysis {
-            pts: (0..10).map(|i| i as f64 * 0.1).collect(),
-            sharpness: vec![10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 15.0, 50.0, 25.0],
-            // Scene 1 (0..4): visible; Scene 2 (4..7): all blank; Scene 3 (7..10): visible.
-            blank: vec![
-                false, false, false, false, true, true, true, false, false, false,
-            ],
-            keyframes: vec![0],
-            cuts: vec![
-                Cut {
+        let mut builder = StreamingSceneBuilder::new(&opts, 10.0, 0.0);
+        let sharpness = [10.0, 20.0, 30.0, 40.0, 0.0, 0.0, 0.0, 15.0, 50.0, 25.0];
+        // Scene 1 (0..4): visible; Scene 2 (4..7): all blank; Scene 3 (7..10): visible.
+        let blank = [
+            false, false, false, false, true, true, true, false, false, false,
+        ];
+        let mut jobs = Vec::new();
+        for i in 0..10u64 {
+            builder.push_frame(
+                i,
+                i as f64 * 0.1,
+                i == 0,
+                sharpness[i as usize],
+                blank[i as usize],
+            );
+            if i == 4 {
+                if let Some(job) = builder.on_cut(Cut {
                     frame: 4,
                     pts: 0.4,
                     score: ScoreParts {
@@ -575,8 +841,11 @@ mod tests {
                         spatial: 0.8,
                         combined: 0.8,
                     },
-                },
-                Cut {
+                }) {
+                    jobs.push(job);
+                }
+            } else if i == 7 {
+                if let Some(job) = builder.on_cut(Cut {
                     frame: 7,
                     pts: 0.7,
                     score: ScoreParts {
@@ -584,11 +853,13 @@ mod tests {
                         spatial: 0.9,
                         combined: 0.9,
                     },
-                },
-            ],
-        };
+                }) {
+                    jobs.push(job);
+                }
+            }
+        }
+        builder.finish(None, |job| jobs.push(job));
 
-        let jobs = build_scene_jobs(&analysis, &info, 2, 0.5, true, 0.0);
         // All-blank middle scene (4..7) is dropped; remaining scenes are re-indexed 1 and 2.
         assert_eq!(jobs.len(), 2);
         assert_eq!(jobs[0].index, 1);
@@ -597,6 +868,117 @@ mod tests {
         assert_eq!(jobs[1].index, 2);
         assert_eq!(jobs[1].start_frame, 7);
         assert_eq!(jobs[1].frame, 8);
+    }
+
+    #[test]
+    fn streaming_builder_bounds_memory_on_long_scenes() {
+        let opts = DetectionOptions {
+            sharpest_window: 3,
+            flash_len: 0.2,
+            skip_blank: true,
+            ..DetectionOptions::default()
+        };
+        let mut builder = StreamingSceneBuilder::new(&opts, 25.0, 0.0);
+        let mut jobs = Vec::new();
+
+        // Simulate 5,000 frames (200s @ 25fps): leading 10 blank frames, then visible frames,
+        // with one cut at frame 2,500 followed by 2,500 all-blank frames.
+        for i in 0..5_000u64 {
+            let pts = i as f64 / 25.0;
+            let is_blank = i < 10 || i >= 2_500;
+            let sharp = if is_blank { 0.0 } else { (i % 17) as f64 + 5.0 };
+            builder.push_frame(i, pts, i % 50 == 0, sharp, is_blank);
+            if i == 2_505 {
+                // Delayed confirmation (5 frames = 0.20s after cut at 2,500).
+                if let Some(job) = builder.on_cut(Cut {
+                    frame: 2_500,
+                    pts: 100.0,
+                    score: ScoreParts {
+                        hist: 0.7,
+                        spatial: 0.7,
+                        combined: 0.7,
+                    },
+                }) {
+                    jobs.push(job);
+                }
+            }
+            if i % 64 == 63 {
+                builder.evict_settled();
+                // Even over thousands of frames without a cut, the ring buffer stays tiny.
+                assert!(
+                    builder.buffer.len() < 160,
+                    "unbounded buffer len {} at frame {i}",
+                    builder.buffer.len()
+                );
+            }
+        }
+        let total = builder.finish(None, |job| jobs.push(job));
+        assert_eq!(total, 5_000);
+        // Second scene (2,500..5,000) was entirely blank and dropped by `skip_blank`.
+        assert_eq!(jobs.len(), 1);
+        assert_eq!(jobs[0].start_frame, 0);
+        assert_eq!(jobs[0].end_frame, 2_500);
+        // Leading 10 blank frames (0..10) were skipped; sharpest of (10, 11, 12) is frame 12 (12 % 17 + 5 = 17).
+        assert_eq!(jobs[0].frame, 12);
+        assert_eq!(jobs[0].gop_start, 0);
+    }
+
+    #[test]
+    fn streaming_eviction_matches_full_retention_identically() {
+        let opts = DetectionOptions {
+            sharpest_window: 4,
+            flash_len: 0.2,
+            skip_blank: true,
+            ..DetectionOptions::default()
+        };
+        let mut evicted = StreamingSceneBuilder::new(&opts, 25.0, 5.0);
+        let mut retained = StreamingSceneBuilder::new(&opts, 25.0, 5.0);
+        let mut jobs_evicted = Vec::new();
+        let mut jobs_retained = Vec::new();
+
+        // Cuts at frames 300, 320 (blank hold 300..320), 900 (leading blanks 900..918), 1800.
+        let cuts = [300u64, 320, 900, 1800];
+        for i in 0..2_200u64 {
+            let pts = 5.0 + i as f64 / 25.0;
+            let is_blank = (300..320).contains(&i) || (900..918).contains(&i);
+            let sharp = ((i * 37 + 11) % 97) as f64;
+            let kf = i % 48 == 0;
+            evicted.push_frame(i, pts, kf, sharp, is_blank);
+            retained.push_frame(i, pts, kf, sharp, is_blank);
+
+            for &c in &cuts {
+                if i == c + 6 {
+                    let cut = Cut {
+                        frame: c,
+                        pts: 5.0 + c as f64 / 25.0,
+                        score: ScoreParts {
+                            hist: 0.6,
+                            spatial: 0.6,
+                            combined: 0.6,
+                        },
+                    };
+                    if let Some(j) = evicted.on_cut(cut) {
+                        jobs_evicted.push(j);
+                    }
+                    if let Some(j) = retained.on_cut(cut) {
+                        jobs_retained.push(j);
+                    }
+                }
+            }
+            evicted.evict_settled();
+        }
+        evicted.finish(None, |j| jobs_evicted.push(j));
+        retained.finish(None, |j| jobs_retained.push(j));
+
+        assert_eq!(jobs_evicted.len(), jobs_retained.len());
+        for (a, b) in jobs_evicted.iter().zip(&jobs_retained) {
+            assert_eq!(
+                (a.index, a.start_frame, a.end_frame, a.frame, a.gop_start, a.sharpness),
+                (b.index, b.start_frame, b.end_frame, b.frame, b.gop_start, b.sharpness)
+            );
+            assert!((a.seek - b.seek).abs() < 1e-9);
+            assert!((a.frame_pts - b.frame_pts).abs() < 1e-9);
+        }
     }
 
     #[test]

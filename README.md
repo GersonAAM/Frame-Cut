@@ -22,7 +22,8 @@ report of every cut.
   `--keyframe-pos`) are compared by variance of the Laplacian, automatically
   stepping past leading black or featureless frames, with `--skip-blank` to drop
   all-black holds altogether.
-- Two-pass pipeline: detection on a tiny stream (320 px wide by default), then
+- Two-pass bounded-memory pipeline: streaming detection on a tiny stream (320 px
+  wide by default) without buffering per-frame tables for the whole video, then
   full-resolution extraction of just the frames that are exported.
 - Exact timestamps for variable frame-rate video, read from FFmpeg's
   `showinfo` filter.
@@ -260,9 +261,10 @@ fn main() -> Result<(), FramecutError> {
 }
 ```
 
-Progress goes to any closure or `ProgressReporter`. `exporter::export_all` runs
-on the current `rayon` pool, so repeated calls do not
-rebuild it. Add
+Progress goes to any closure or `ProgressReporter`. For long recordings or
+real-time pipelines, `detect_scenes_streaming` emits each `SceneJob` as soon as
+its closing cut is confirmed in bounded `O(1)` memory. `exporter::export_all`
+runs on the current `rayon` pool, so repeated calls do not rebuild it. Add
 `features = ["webp-lossy"]` for lossy WebP.
 
 ### License
@@ -286,9 +288,10 @@ Released under the MIT License. See [LICENSE](LICENSE).
   cada escena (o alrededor de `--keyframe-pos`) mediante la varianza del
   Laplaciano, saltando automáticamente fotogramas iniciales en negro o vacíos,
   y permitiendo descartar escenas completamente en negro con `--skip-blank`.
-- Pipeline en dos pasadas: detección sobre un stream diminuto (320 px de ancho
-  por defecto) y extracción a resolución completa solo de los frames que se
-  exportan.
+- Pipeline en dos pasadas con memoria acotada: detección en streaming sobre un
+  flujo diminuto (320 px de ancho por defecto) sin acumular tablas por cada
+  frame del video completo, y extracción a resolución completa solo de los
+  frames que se exportan.
 - Timestamps exactos en video de frame rate variable, leídos del filtro
   `showinfo` de FFmpeg.
 - Cálculo de métricas, extracción y codificación en paralelo con `rayon`.
@@ -492,9 +495,11 @@ framecut = { version = "0.1", default-features = false }
 
 El ejemplo de uso está en la sección en inglés. El progreso se recibe con
 cualquier closure o `ProgressReporter`, y los errores son de tipo
-`FramecutError`. `exporter::export_all` usa el pool de `rayon` actual, así que
-llamarla muchas veces no lo vuelve a crear. Añade `features = ["webp-lossy"]`
-para WebP con pérdida.
+`FramecutError`. Para grabaciones largas o flujos continuos,
+`detect_scenes_streaming` entrega cada `SceneJob` en cuanto se confirma el
+siguiente corte usando memoria constante `O(1)`. `exporter::export_all` usa el
+pool de `rayon` actual, así que llamarla muchas veces no lo vuelve a crear.
+Añade `features = ["webp-lossy"]` para WebP con pérdida.
 
 ### Licencia
 
