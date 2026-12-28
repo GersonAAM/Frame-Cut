@@ -83,6 +83,19 @@ pub struct Cli {
     #[arg(long, value_name = "PATH")]
     pub json_out: Option<PathBuf>,
 
+    /// Write a tiled contact_sheet.<ext> overview image to the output directory.
+    #[arg(long)]
+    pub contact_sheet: bool,
+
+    /// Number of columns in the contact sheet grid (used with --contact-sheet).
+    #[arg(long, value_name = "N", default_value_t = 4,
+          value_parser = clap::value_parser!(u32).range(1..=32))]
+    pub contact_cols: u32,
+
+    /// Write a self-contained visual scenes.html report to the output directory.
+    #[arg(long)]
+    pub html: bool,
+
     /// Enable FFmpeg hardware-accelerated decoding (-hwaccel auto) in the detection pass.
     #[arg(long)]
     pub hwaccel: bool,
@@ -238,6 +251,7 @@ mod tests {
         assert_eq!(cli.keyframe_pos, 0.0);
         assert!(!cli.skip_blank);
         assert!(cli.start.is_none() && cli.end.is_none());
+        assert!(!cli.contact_sheet && cli.contact_cols == 4 && !cli.html);
         assert!(!cli.json && !cli.json_only && cli.json_out.is_none() && !cli.hwaccel);
     }
 

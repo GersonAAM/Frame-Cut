@@ -28,6 +28,9 @@ fn run(cli: Cli) -> Result<()> {
     if !cli.input.is_file() {
         bail!("input file not found: {}", cli.input.display());
     }
+    if cli.json_only && cli.contact_sheet {
+        bail!("--contact-sheet cannot be used with --json-only because no images are exported");
+    }
 
     let start_sec = cli.start.unwrap_or(0.0);
     if let Some(end_sec) = cli.end {
@@ -51,7 +54,8 @@ fn run(cli: Cli) -> Result<()> {
     let (aw, ah) = info.analysis_size(cli.analysis_width);
     let (ew, eh) = info.export_size(cli.max_width);
 
-    let needs_out_dir = !cli.json_only || (want_json && cli.json_out.is_none());
+    let needs_out_dir =
+        !cli.json_only || (want_json && cli.json_out.is_none()) || cli.html || cli.contact_sheet;
     if needs_out_dir {
         std::fs::create_dir_all(&cli.output)
             .with_context(|| format!("could not create output directory {}", cli.output.display()))?;
@@ -174,26 +178,56 @@ fn run(cli: Cli) -> Result<()> {
         res
     };
 
+    let report_settings = ReportSettings {
+        threshold: cli.threshold,
+        transition_sensitivity: cli.transition_sensitivity,
+        min_scene_len: cli.min_scene_len,
+        flash_len: cli.flash_len,
+        hist_weight: cli.hist_weight,
+        sharpest_window: cli.sharpest_window,
+        keyframe_pos: cli.keyframe_pos,
+        skip_blank: cli.skip_blank,
+        start: cli.start,
+        end: cli.end,
+        analysis_width: detection.analysis_width,
+        analysis_height: detection.analysis_height,
+        export_width: ew,
+        export_height: eh,
+        format: format.extension(),
+        quality: cli.quality,
+        hwaccel: cli.hwaccel,
+    };
+
+    let contact_sheet_path = if cli.contact_sheet {
+        exporter::write_contact_sheet(
+            &cli.output,
+            &detection.info,
+            &exported,
+            &exporter::ContactSheetOptions {
+                columns: cli.contact_cols,
+                thumb_width: 360,
+                format,
+                quality: cli.quality,
+            },
+        )?
+    } else {
+        None
+    };
+
+    let html_path = if cli.html {
+        Some(exporter::write_html_report(
+            &cli.output,
+            &cli.input,
+            &detection.info,
+            &report_settings,
+            detection.total_frames,
+            &exported,
+        )?)
+    } else {
+        None
+    };
+
     let report_path = if want_json {
-        let report_settings = ReportSettings {
-            threshold: cli.threshold,
-            transition_sensitivity: cli.transition_sensitivity,
-            min_scene_len: cli.min_scene_len,
-            flash_len: cli.flash_len,
-            hist_weight: cli.hist_weight,
-            sharpest_window: cli.sharpest_window,
-            keyframe_pos: cli.keyframe_pos,
-            skip_blank: cli.skip_blank,
-            start: cli.start,
-            end: cli.end,
-            analysis_width: detection.analysis_width,
-            analysis_height: detection.analysis_height,
-            export_width: ew,
-            export_height: eh,
-            format: format.extension(),
-            quality: cli.quality,
-            hwaccel: cli.hwaccel,
-        };
         match cli.json_out.as_deref() {
             Some(p) if p == Path::new("-") => {
                 let stdout = io::stdout().lock();
@@ -257,6 +291,12 @@ fn run(cli: Cli) -> Result<()> {
             println!("{summary}");
             if let Some(path) = report_path {
                 println!("report: {}", path.display());
+            }
+            if let Some(path) = html_path {
+                println!("html: {}", path.display());
+            }
+            if let Some(path) = contact_sheet_path {
+                println!("contact sheet: {}", path.display());
             }
         }
     }

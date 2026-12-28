@@ -31,6 +31,7 @@ pub mod detector;
 pub mod error;
 pub mod exporter;
 pub mod progress;
+mod visual;
 
 use std::path::Path;
 use std::sync::mpsc;

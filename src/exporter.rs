@@ -15,6 +15,8 @@ use crate::detector::ScoreParts;
 use crate::error::{FramecutError, Result};
 use crate::progress::ProgressReporter;
 
+pub use crate::visual::{write_contact_sheet, write_html_report, ContactSheetOptions};
+
 /// Frames worth decoding and discarding to reach the next GOP instead of starting
 /// another ffmpeg process.
 const MERGE_GAP_FRAMES: u64 = 48;

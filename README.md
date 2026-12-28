@@ -27,8 +27,8 @@ report of every cut.
 - Exact timestamps for variable frame-rate video, read from FFmpeg's
   `showinfo` filter.
 - Parallel feature computation and parallel extraction/encoding with `rayon`.
-- `jpg`, `png` and `webp` output; JSON report with frame numbers, timestamps
-  and scores.
+- `jpg`, `png` and `webp` output; JSON report, tiled contact sheet
+  (`--contact-sheet`), and interactive self-contained HTML report (`--html`).
 - No FFmpeg libraries are linked: `ffmpeg`/`ffprobe` run as subprocesses, so
   the build is a plain `cargo build` on Linux and Windows.
 
@@ -116,6 +116,9 @@ framecut -i movie.mp4 --start 00:10:00 --end 00:15:30 --json
 | `--keyframe-pos <FLOAT>` | `0.0` | Relative position inside each scene (`0.0-1.0`) where keyframe selection starts. |
 | `--skip-blank` | off | Discard scenes that are entirely black or featureless (e.g. fade-to-black holds). |
 | `--json` | off | Write `scenes.json` to the output directory. |
+| `--contact-sheet` | off | Write a tiled `contact_sheet.<ext>` overview image to the output directory. |
+| `--contact-cols <N>` | `4` | Number of columns in the contact sheet grid. |
+| `--html` | off | Write a self-contained visual `scenes.html` report to the output directory. |
 | `--hwaccel` | off | Pass `-hwaccel auto` to FFmpeg in the detection pass. |
 | `--analysis-width <PX>` | `320` | Width of the detection stream. |
 | `--max-width <PX>` | original | Downscale exported frames to at most this width. |
@@ -284,8 +287,8 @@ Released under the MIT License. See [LICENSE](LICENSE).
 - Timestamps exactos en video de frame rate variable, leídos del filtro
   `showinfo` de FFmpeg.
 - Cálculo de métricas, extracción y codificación en paralelo con `rayon`.
-- Salida `jpg`, `png` y `webp`, y reporte JSON con número de frame, timestamp y
-  puntuación.
+- Salida `jpg`, `png` y `webp`; reporte JSON, hoja de contactos en cuadrícula
+  (`--contact-sheet`) y reporte visual HTML autocontenido (`--html`).
 - No enlaza librerías de FFmpeg: `ffmpeg`/`ffprobe` se ejecutan como
   subprocesos, así que compilar es un simple `cargo build` en Linux y Windows.
 
@@ -373,6 +376,9 @@ framecut -i pelicula.mp4 --start 00:10:00 --end 00:15:30 --json
 | `--keyframe-pos <FLOAT>` | `0.0` | Posición relativa dentro de cada escena (`0.0-1.0`) donde inicia la selección del frame. |
 | `--skip-blank` | no | Descarta escenas cuyos frames sean todos negros o planos vacíos. |
 | `--json` | no | Escribe `scenes.json` en el directorio de salida. |
+| `--contact-sheet` | no | Genera una cuadrícula `contact_sheet.<ext>` con todas las escenas en el directorio de salida. |
+| `--contact-cols <N>` | `4` | Número de columnas de la hoja de contactos. |
+| `--html` | no | Genera un reporte visual interactivo `scenes.html` en el directorio de salida. |
 | `--hwaccel` | no | Pasa `-hwaccel auto` a FFmpeg en la pasada de detección. |
 | `--analysis-width <PX>` | `320` | Ancho del stream de detección. |
 | `--max-width <PX>` | original | Reduce los frames exportados a este ancho como máximo. |
